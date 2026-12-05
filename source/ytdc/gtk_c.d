@@ -48,6 +48,7 @@ enum guint GDK_KEY_n = 0x06e;
 enum guint GDK_KEY_p = 0x070;
 enum guint GDK_KEY_q = 0x071;
 enum guint GDK_KEY_r = 0x072;
+enum guint GDK_KEY_s = 0x073;
 enum guint GDK_KEY_v = 0x076;
 
 // GLib / GObject

@@ -38,6 +38,7 @@ private string makeTempDir(string tag) {
 
 unittest {
     // Track & duration formatting
+    assert(APP_VERSION == "0.1.1");
     auto t = Track("dQw4w9WgXcQ", "Never Gonna Give You Up", "", "Whenever You Need Somebody", 213);
     assert(t.artist == "Unknown Artist");
     assert(t.watchUrl == "https://music.youtube.com/watch?v=dQw4w9WgXcQ");
@@ -424,14 +425,15 @@ unittest {
     assert(lastState == PlaybackState.playing);
     player.loadUrl("https://cdn.example/second.webm");
 
-    // First EOF after replacing an active track is suppressed; next EOF triggers onTrackEnd.
-    player.handleIpcMessage(`{"event":"end-file","reason":"eof"}`);
+    // Replacing an active track emits reason="stop", which must not trigger onTrackEnd.
+    player.handleIpcMessage(`{"event":"end-file","reason":"stop"}`);
     assert(ends == 0);
     player.handleIpcMessage(`{"event":"property-change","name":"duration","data":180.5}`);
     player.handleIpcMessage(`{"event":"property-change","name":"time-pos","data":42.25}`);
     assert(lastDur == 180.5 && lastPos == 42.25);
     player.handleIpcMessage(`{"event":"property-change","name":"pause","data":true}`);
     assert(lastState == PlaybackState.paused);
+    // Natural track completion emits reason="eof" and advances the queue even after replacement.
     player.handleIpcMessage(`{"event":"end-file","reason":"eof"}`);
     assert(ends == 1);
 
@@ -538,4 +540,174 @@ unittest {
     viz.decayFrame();
     viz.snapshot(pts, rms, phase);
     assert(rms < prevRms);
+}
+
+unittest {
+    // PlaybackQueue shuffle mode preserves current track and restores original order when disabled
+    auto sq = new PlaybackQueue([
+        Track("t1111111", "Track 1"),
+        Track("t2222222", "Track 2"),
+        Track("t3333333", "Track 3"),
+        Track("t4444444", "Track 4"),
+        Track("t5555555", "Track 5"),
+    ], 42);
+
+    Track cur;
+    assert(sq.playAt(2, cur) && cur.id == "t3333333");
+    assert(sq.toggleShuffle());
+    assert(sq.shuffle());
+    assert(sq.currentIndex() == 0);
+    assert(sq.currentTrack(cur) && cur.id == "t3333333");
+    assert(sq.size() == 5);
+
+    auto shuffled = sq.tracks();
+    assert(shuffled[0].id == "t3333333");
+
+    // Disable shuffle restores original playlist order while staying on the active track
+    assert(!sq.toggleShuffle());
+    assert(!sq.shuffle());
+    auto restored = sq.tracks();
+    assert(restored.length == 5);
+    assert(restored[0].id == "t1111111");
+    assert(restored[2].id == "t3333333");
+    assert(sq.currentIndex() == 2);
+
+    // Enabling shuffle before replaceAll keeps clicked startIndex at slot 0
+    assert(sq.toggleShuffle());
+    sq.replaceAll([
+        Track("a1111111", "A1"),
+        Track("a2222222", "A2"),
+        Track("a3333333", "A3"),
+        Track("a4444444", "A4"),
+    ], 2);
+    assert(sq.currentIndex() == 0);
+    assert(sq.currentTrack(cur) && cur.id == "a3333333");
+    assert(sq.replaceTrackById("a3333333", Track("a9999999", "A3 Replacement")));
+    assert(sq.currentTrack(cur) && cur.id == "a9999999");
+    assert(!sq.toggleShuffle());
+    assert(sq.tracks()[2].id == "a9999999");
+}
+
+unittest {
+    // Controller fallback ranking and recovery when an unavailable video ID fails to resolve or play
+    auto orig = Track("o0DtUfdhmM8", "Shapeless (Judgement)", "inheartswake", "", 201);
+    auto candidates = [
+        Track("cover111", "Shapeless (Judgement) Live Cover", "Random Guy", "", 195),
+        Track("qoYPYUwPNVg", "Shapeless (Judgement) (feat. Adrian Fitipaldes)", "In Hearts Wake", "Divination", 201),
+    ];
+    auto ranked = Controller.rankFallbackCandidates(orig, candidates);
+    assert(ranked.length == 2);
+    assert(ranked[0].id == "qoYPYUwPNVg");
+
+    auto dir = makeTempDir("fallback");
+    scope (exit) rmdirRecurse(dir);
+    auto sockPath = buildPath(dir, "mpv.sock");
+
+    auto server = new Socket(AddressFamily.UNIX, SocketType.STREAM);
+    scope (exit) server.close();
+    server.bind(new UnixAddress(sockPath));
+    server.listen(1);
+
+    auto player = new MpvPlayer(sockPath, false);
+    player.start();
+    auto conn = server.accept();
+    scope (exit) conn.close();
+
+    auto client = new InnerTubeClient((string url, string bodyData, const(string[string]) headers) {
+        immutable searchJson = `{
+            "contents": {
+                "tabbedSearchResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicShelfRenderer": {
+                                            "contents": [{
+                                                "musicResponsiveListItemRenderer": {
+                                                    "playlistItemData": {"videoId": "qoYPYUwPNVg"},
+                                                    "flexColumns": [
+                                                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Shapeless (Judgement) (feat. Adrian Fitipaldes)"}]}}},
+                                                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "In Hearts Wake"}, {"text": " • "}, {"text": "Divination"}, {"text": " • "}, {"text": "3:21"}]}}}
+                                                    ]
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        }`;
+        return HttpResponse(200, searchJson, "OK");
+    });
+
+    int resolveCalls = 0;
+    auto resolver = new StreamResolver((string[] args) {
+        resolveCalls++;
+        auto target = args[$ - 1];
+        if (target.canFind("o0DtUfdhmM8"))
+            throw new ResolutionException("Video unavailable");
+        return CommandResult(0, "https://cdn.example/shapeless.webm\n");
+    });
+
+    auto ctrl = new Controller(client, resolver, player, new PlaybackQueue(), null, false);
+    scope (exit) ctrl.shutdown();
+
+    bool shuffleState = false;
+    int shuffleEvents = 0;
+    ctrl.onShuffleChanged = (bool enabled) {
+        shuffleState = enabled;
+        shuffleEvents++;
+    };
+    assert(ctrl.toggleShuffle());
+    assert(shuffleState && shuffleEvents == 1);
+
+    string startedId;
+    ctrl.onTrackStarted = (Track t) { startedId = t.id; };
+    ctrl.playTrack(orig);
+
+    foreach (_; 0 .. 40) {
+        if (startedId == "qoYPYUwPNVg")
+            break;
+        Thread.sleep(msecs(25));
+    }
+    assert(startedId == "qoYPYUwPNVg");
+    Track qCur;
+    assert(ctrl.queue.currentTrack(qCur) && qCur.id == "qoYPYUwPNVg");
+
+    // Also test runtime mpv end-file error fallback when watchUrl passthrough fails
+    auto runtimePlayer = new MpvPlayer(buildPath(dir, "mpv2.sock"), false);
+    scope (exit) runtimePlayer.shutdown();
+    auto s2 = new Socket(AddressFamily.UNIX, SocketType.STREAM);
+    scope (exit) s2.close();
+    s2.bind(new UnixAddress(buildPath(dir, "mpv2.sock")));
+    s2.listen(1);
+    runtimePlayer.start();
+    auto c2 = s2.accept();
+    scope (exit) c2.close();
+
+    auto ctrl2 = new Controller(client, new StreamResolver(), runtimePlayer, new PlaybackQueue(), null, false);
+    scope (exit) ctrl2.shutdown();
+
+    string[] startedIds;
+    ctrl2.onTrackStarted = (Track t) { startedIds ~= t.id; };
+    ctrl2.playTrack(Track("dead1234", "Shapeless (Judgement)", "inheartswake", "", 201));
+
+    foreach (_; 0 .. 40) {
+        if (startedIds.length >= 1)
+            break;
+        Thread.sleep(msecs(25));
+    }
+    assert(startedIds.length == 1 && startedIds[0] == "dead1234");
+    runtimePlayer.handleIpcMessage(`{"event":"end-file","reason":"error"}`);
+
+    foreach (_; 0 .. 40) {
+        if (startedIds.length >= 2)
+            break;
+        Thread.sleep(msecs(25));
+    }
+    assert(startedIds.length == 2 && startedIds[1] == "qoYPYUwPNVg");
 }

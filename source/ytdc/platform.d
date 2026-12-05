@@ -17,6 +17,7 @@ import std.string : indexOf, split, splitLines, strip, toLower;
 enum string APP_ID = "org.ytdc.Player";
 enum string APP_NAME = "YTDC";
 enum string BINARY_NAME = "ytdc";
+enum string APP_VERSION = "0.1.1";
 enum string AUDIO_CLIENT_NAME = APP_ID;
 
 /// Ensures GTK selects the native Wayland backend when running under Wayland

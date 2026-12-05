@@ -3,13 +3,17 @@ module ytdc.controller;
 import core.sync.mutex : Mutex;
 import core.thread : Thread;
 import core.time : MonoTime, msecs, seconds;
+import std.algorithm : sort;
+import std.ascii : isAlphaNum;
+import std.math : abs;
+import std.string : indexOf, strip, toLower;
 import ytdc.auth : AuthException, AuthSession, DeviceFlow, PollOutcome, SessionStore;
 import ytdc.innertube : InnerTubeClient;
 import ytdc.models : PlaybackState, Playlist, RepeatMode, Track;
 import ytdc.mpris : MprisService;
 import ytdc.mpv_player : MpvPlayer;
 import ytdc.queue : PlaybackQueue;
-import ytdc.stream_resolver : StreamResolver;
+import ytdc.stream_resolver : ResolutionException, StreamResolver;
 
 enum AccountState {
     signedOut,
@@ -33,6 +37,12 @@ final class Controller {
     private ulong _browseGeneration = 0;
     private bool _signingIn = false;
     private bool _authCancel = false;
+    private Track _activeTrack;
+    private Track _pendingOriginal;
+    private Track[] _pendingFallbacks;
+    private bool _hasStartedAudio = false;
+    private bool _fallbackAttempted = false;
+    private Track[string] _fallbackCache;
 
     void delegate(Track[]) onSearchResults;
     void delegate(Playlist[]) onPlaylists;
@@ -43,6 +53,7 @@ final class Controller {
     void delegate(PlaybackState, const(Track)*) onStateChanged;
     void delegate(double, double) onTimeUpdated;
     void delegate(RepeatMode) onRepeatChanged;
+    void delegate(bool) onShuffleChanged;
     void delegate(string) onError;
     void delegate(string, string) onAuthPrompt;
     void delegate(bool) onAuthChanged;
@@ -271,11 +282,11 @@ final class Controller {
         });
     }
 
-    void playTracks(const(Track)[] tracks) {
+    void playTracks(const(Track)[] tracks, ptrdiff_t startIndex = 0) {
         if (tracks.length == 0)
             return;
 
-        _queue.replaceAll(tracks, 0);
+        _queue.replaceAll(tracks, startIndex);
         if (onQueueChanged !is null)
             onQueueChanged(_queue.tracks(), _queue.currentIndex());
         playCurrentAsync();
@@ -399,6 +410,19 @@ final class Controller {
         return mode;
     }
 
+    bool shuffleEnabled() {
+        return _queue.shuffle();
+    }
+
+    bool toggleShuffle() {
+        auto enabled = _queue.toggleShuffle();
+        if (onQueueChanged !is null)
+            onQueueChanged(_queue.tracks(), _queue.currentIndex());
+        if (onShuffleChanged !is null)
+            onShuffleChanged(enabled);
+        return enabled;
+    }
+
     private MprisService buildMpris() {
         auto svc = new MprisService();
         svc.onPlayPause = () => togglePause();
@@ -433,6 +457,11 @@ final class Controller {
         };
 
         _player.onTimeUpdate = (double pos, double dur) {
+            if (pos > 0.2) {
+                synchronized (_genMutex) {
+                    _hasStartedAudio = true;
+                }
+            }
             if (onTimeUpdated !is null)
                 onTimeUpdated(pos, dur);
             if (_enableMpris && _mpris !is null)
@@ -444,6 +473,8 @@ final class Controller {
         };
 
         _player.onError = (string msg) {
+            if (tryRecoverPlaybackError())
+                return;
             if (onError !is null)
                 onError(msg);
         };
@@ -455,43 +486,302 @@ final class Controller {
         }
     }
 
+    private bool isCurrentPlay(ulong gen) {
+        synchronized (_genMutex) {
+            return gen == _playGeneration;
+        }
+    }
+
     private void playCurrentAsync() {
         Track track;
         if (!_queue.currentTrack(track))
             return;
 
         ulong gen;
+        Track effectiveTrack = track;
+        bool replacedFromCache = false;
         synchronized (_genMutex) {
             _playGeneration++;
             gen = _playGeneration;
+            if (auto cached = track.id in _fallbackCache) {
+                effectiveTrack = *cached;
+                replacedFromCache = true;
+            }
+            _activeTrack = effectiveTrack;
+            _pendingOriginal = effectiveTrack;
+            _pendingFallbacks.length = 0;
+            _hasStartedAudio = false;
+            _fallbackAttempted = replacedFromCache;
+        }
+
+        if (replacedFromCache) {
+            _queue.replaceTrackById(track.id, effectiveTrack);
+            if (onQueueChanged !is null)
+                onQueueChanged(_queue.tracks(), _queue.currentIndex());
         }
 
         if (onLoading !is null)
-            onLoading(track);
+            onLoading(effectiveTrack);
 
         spawnWorker(() {
+            loadTrackForGeneration(gen, effectiveTrack, !replacedFromCache);
+        });
+    }
+
+    private void loadTrackForGeneration(ulong gen, Track track, bool allowFallback) {
+        try {
+            auto streamUrl = _resolver.resolve(track);
+            if (!isCurrentPlay(gen))
+                return;
+
+            _player.loadUrl(streamUrl);
+            if (!isCurrentPlay(gen))
+                return;
+            if (onTrackStarted !is null)
+                onTrackStarted(track);
+            syncMpris(PlaybackState.playing, &track);
+        } catch (ResolutionException e) {
+            if (!isCurrentPlay(gen))
+                return;
+            if (allowFallback && tryPlayFallbackSync(gen, track))
+                return;
+            if (isCurrentPlay(gen) && onError !is null)
+                onError("Playback failed: " ~ e.msg);
+        } catch (Exception e) {
+            if (isCurrentPlay(gen) && onError !is null)
+                onError("Playback failed: " ~ e.msg);
+        }
+    }
+
+    private bool tryRecoverPlaybackError() {
+        ulong gen;
+        Track origTrack;
+        Track nextCandidate;
+        bool useQueuedFallback = false;
+        bool needSearch = false;
+
+        synchronized (_genMutex) {
+            if (_playGeneration == 0 || _hasStartedAudio)
+                return false;
+            gen = _playGeneration;
+            if (!_fallbackAttempted && _activeTrack.id.length > 0 && _activeTrack.title.length > 0) {
+                _fallbackAttempted = true;
+                _pendingOriginal = _activeTrack;
+                origTrack = _activeTrack;
+                needSearch = true;
+            } else if (_pendingFallbacks.length > 0) {
+                nextCandidate = _pendingFallbacks[0];
+                _pendingFallbacks = _pendingFallbacks[1 .. $];
+                origTrack = _pendingOriginal;
+                useQueuedFallback = true;
+            } else {
+                return false;
+            }
+        }
+
+        if (needSearch) {
+            if (onLoading !is null)
+                onLoading(origTrack);
+            spawnWorker(() {
+                if (!tryPlayFallbackSync(gen, origTrack) && isCurrentPlay(gen) && onError !is null)
+                    onError("Playback failed: " ~ origTrack.title ~ " is unavailable");
+            });
+            return true;
+        }
+
+        if (useQueuedFallback) {
+            if (onLoading !is null)
+                onLoading(nextCandidate);
+            spawnWorker(() {
+                applyFallbackCandidate(gen, origTrack, nextCandidate);
+            });
+            return true;
+        }
+
+        return false;
+    }
+
+    private bool tryPlayFallbackSync(ulong gen, Track origTrack) {
+        auto candidates = findFallbackCandidates(origTrack);
+        if (candidates.length == 0 || !isCurrentPlay(gen))
+            return false;
+
+        foreach (i, candidate; candidates) {
+            if (!isCurrentPlay(gen))
+                return false;
             try {
-                auto streamUrl = _resolver.resolve(track);
-                bool isLatest;
+                auto streamUrl = _resolver.resolve(candidate);
+                if (!isCurrentPlay(gen))
+                    return false;
+
                 synchronized (_genMutex) {
-                    isLatest = (gen == _playGeneration);
+                    if (gen != _playGeneration)
+                        return false;
+                    _pendingFallbacks = candidates[i + 1 .. $].dup;
+                    _activeTrack = candidate;
+                    _fallbackCache[origTrack.id] = candidate;
                 }
-                if (!isLatest)
-                    return;
+
+                if (_queue.replaceTrackById(origTrack.id, candidate) && onQueueChanged !is null)
+                    onQueueChanged(_queue.tracks(), _queue.currentIndex());
 
                 _player.loadUrl(streamUrl);
+                if (!isCurrentPlay(gen))
+                    return false;
                 if (onTrackStarted !is null)
-                    onTrackStarted(track);
-                syncMpris(PlaybackState.playing, &track);
-            } catch (Exception e) {
-                bool isLatest;
-                synchronized (_genMutex) {
-                    isLatest = (gen == _playGeneration);
-                }
-                if (isLatest && onError !is null)
-                    onError("Playback failed: " ~ e.msg);
+                    onTrackStarted(candidate);
+                syncMpris(PlaybackState.playing, &candidate);
+                return true;
+            } catch (ResolutionException) {
+                continue;
             }
-        });
+        }
+        return false;
+    }
+
+    private void applyFallbackCandidate(ulong gen, Track origTrack, Track candidate) {
+        if (!isCurrentPlay(gen))
+            return;
+        try {
+            auto streamUrl = _resolver.resolve(candidate);
+            if (!isCurrentPlay(gen))
+                return;
+
+            string replaceId;
+            synchronized (_genMutex) {
+                if (gen != _playGeneration)
+                    return;
+                replaceId = _activeTrack.id;
+                _activeTrack = candidate;
+                _fallbackCache[origTrack.id] = candidate;
+            }
+
+            if (_queue.replaceTrackById(replaceId, candidate) && onQueueChanged !is null)
+                onQueueChanged(_queue.tracks(), _queue.currentIndex());
+
+            _player.loadUrl(streamUrl);
+            if (!isCurrentPlay(gen))
+                return;
+            if (onTrackStarted !is null)
+                onTrackStarted(candidate);
+            syncMpris(PlaybackState.playing, &candidate);
+        } catch (Exception e) {
+            if (isCurrentPlay(gen) && onError !is null)
+                onError("Playback failed: " ~ e.msg);
+        }
+    }
+
+    private Track[] findFallbackCandidates(const Track orig) {
+        auto query = buildFallbackQuery(orig);
+        if (query.length == 0)
+            return [];
+
+        Track[] results;
+        try {
+            results = _client.search(query, true);
+        } catch (Exception) {
+            results = [];
+        }
+
+        auto ranked = rankFallbackCandidates(orig, results);
+        if (ranked.length == 0) {
+            try {
+                results = _client.search(query, false);
+            } catch (Exception) {
+                results = [];
+            }
+            ranked = rankFallbackCandidates(orig, results);
+        }
+
+        if (ranked.length > 3)
+            ranked = ranked[0 .. 3];
+        return ranked;
+    }
+
+    package static string buildFallbackQuery(const Track orig) {
+        auto title = orig.title.strip;
+        if (title.length == 0)
+            return "";
+        auto artist = orig.artist.strip;
+        if (artist.length > 0 && artist.toLower() != "unknown artist")
+            return title ~ " " ~ artist;
+        return title;
+    }
+
+    package static Track[] rankFallbackCandidates(const Track orig, const(Track)[] candidates) {
+        struct Scored {
+            Track track;
+            int score;
+            size_t order;
+        }
+
+        static string compactAlphaNum(string text) {
+            char[] buf;
+            foreach (char c; text.toLower()) {
+                if (isAlphaNum(c))
+                    buf ~= c;
+            }
+            return cast(string) buf;
+        }
+
+        auto origTitle = compactAlphaNum(orig.title);
+        auto origArtist = compactAlphaNum(orig.artist);
+        bool hasOrigArtist = origArtist.length > 0 && origArtist != "unknownartist";
+        auto lowerOrig = orig.title.toLower();
+
+        static immutable string[] altTags = [
+            "live", "cover", "karaoke", "instrumental", "nightcore", "slowed", "reverb"
+        ];
+
+        Scored[] list;
+        foreach (idx, cand; candidates) {
+            if (cand.id.length == 0 || cand.id == orig.id)
+                continue;
+
+            int score = 0;
+            auto candTitle = compactAlphaNum(cand.title);
+            auto candArtist = compactAlphaNum(cand.artist);
+
+            if (origTitle.length > 0) {
+                if (candTitle == origTitle)
+                    score += 100;
+                else if (candTitle.indexOf(origTitle) >= 0 || origTitle.indexOf(candTitle) >= 0)
+                    score += 70;
+            }
+
+            if (hasOrigArtist && candArtist.length > 0) {
+                if (candArtist == origArtist)
+                    score += 80;
+                else if (candArtist.indexOf(origArtist) >= 0 || origArtist.indexOf(candArtist) >= 0)
+                    score += 55;
+            }
+
+            if (orig.durationSeconds > 0 && cand.durationSeconds > 0) {
+                auto diff = abs(orig.durationSeconds - cand.durationSeconds);
+                if (diff <= 3)
+                    score += 50;
+                else if (diff <= 10)
+                    score += 25;
+                else if (diff > 60)
+                    score -= 40;
+            }
+
+            auto lowerCand = cand.title.toLower();
+            foreach (tag; altTags) {
+                if (lowerCand.indexOf(tag) >= 0 && lowerOrig.indexOf(tag) < 0)
+                    score -= 50;
+            }
+
+            list ~= Scored(cand, score, idx);
+        }
+
+        sort!((a, b) => a.score != b.score ? a.score > b.score : a.order < b.order)(list);
+
+        Track[] outTracks;
+        outTracks.reserve(list.length);
+        foreach (item; list)
+            outTracks ~= item.track;
+        return outTracks;
     }
 
     private void syncMpris(PlaybackState state, const(Track)* track) {

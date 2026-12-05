@@ -47,6 +47,7 @@ To use your own OAuth client, place `client_id` and `client_secret` in `$XDG_CON
 | `Escape` | Return focus from search bar |
 | `Space` | Play / Pause |
 | `N` / `P` | Next / Previous track |
+| `S` | Toggle shuffle |
 | `R` | Cycle repeat mode |
 | `M` | Mute / Unmute |
 | `V` | Cycle waveform visualizer (`Wave` / `Wave+` / `Off`) |

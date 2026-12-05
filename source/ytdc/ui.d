@@ -141,6 +141,7 @@ final class MainWindow {
     private ArtSlot _nowArtSlot;
     private gpointer _playPauseBtn;
     private gpointer _repeatBtn;
+    private gpointer _shuffleBtn;
     private gpointer _elapsedLabel;
     private gpointer _durationLabel;
     private gpointer _seekAdjustment;
@@ -435,7 +436,8 @@ button.ytdc-pill-btn {
   font-size: 12px;
   font-weight: 600;
 }
-button.ytdc-pill-btn:checked {
+button.ytdc-pill-btn:checked,
+button.ytdc-pill-btn.ytdc-pill-active {
   background-color: %s;
   border-color: %s;
   color: %s;
@@ -806,6 +808,11 @@ CSS",
         gtk_widget_set_tooltip_text(nextBtn, "Next (N)".toStringz);
         g_signal_connect_data(nextBtn, "clicked", cast(GCallback) &onNextClicked, cast(void*) this, null, 0);
 
+        _shuffleBtn = gtk_button_new_with_label("Shuffle: Off");
+        gtk_widget_add_css_class(_shuffleBtn, "ytdc-pill-btn");
+        gtk_widget_set_tooltip_text(_shuffleBtn, "Toggle shuffle (S)".toStringz);
+        g_signal_connect_data(_shuffleBtn, "clicked", cast(GCallback) &onShuffleClicked, cast(void*) this, null, 0);
+
         _repeatBtn = gtk_button_new_with_label("Repeat: Off");
         gtk_widget_add_css_class(_repeatBtn, "ytdc-pill-btn");
         gtk_widget_set_tooltip_text(_repeatBtn, "Cycle repeat mode (R)".toStringz);
@@ -814,6 +821,7 @@ CSS",
         gtk_box_append(controls, prevBtn);
         gtk_box_append(controls, _playPauseBtn);
         gtk_box_append(controls, nextBtn);
+        gtk_box_append(controls, _shuffleBtn);
         gtk_box_append(controls, _repeatBtn);
         gtk_box_append(centerBox, controls);
 
@@ -881,6 +889,7 @@ CSS",
 
         _controller.onPlaylistTracks = (Playlist playlist, Track[] tracks) {
             runOnUiThread(() {
+                _activePlaylistId = playlist.id;
                 gtk_label_set_text(_resultsHeading, playlist.title.toStringz);
                 string sub = playlist.author.length > 0
                     ? format("%d songs • %s", tracks.length, playlist.author)
@@ -944,6 +953,16 @@ CSS",
                         break;
                 }
                 gtk_button_set_label(_repeatBtn, lbl.toStringz);
+            });
+        };
+
+        _controller.onShuffleChanged = (bool enabled) {
+            runOnUiThread(() {
+                gtk_button_set_label(_shuffleBtn, (enabled ? "Shuffle: On" : "Shuffle: Off").toStringz);
+                if (enabled)
+                    gtk_widget_add_css_class(_shuffleBtn, "ytdc-pill-active");
+                else
+                    gtk_widget_remove_css_class(_shuffleBtn, "ytdc-pill-active");
             });
         };
 
@@ -1468,7 +1487,7 @@ CSS",
 
         _helpWindow = gtk_window_new();
         gtk_window_set_title(_helpWindow, "YTDC Shortcuts".toStringz);
-        gtk_window_set_default_size(_helpWindow, 360, 260);
+        gtk_window_set_default_size(_helpWindow, 360, 290);
         gtk_window_set_transient_for(_helpWindow, _window);
         gtk_window_set_modal(_helpWindow, 1);
         gtk_widget_add_css_class(_helpWindow, "ytdc-window");
@@ -1485,6 +1504,7 @@ CSS",
             ["Escape", "Leave search bar"],
             ["Space", "Play / Pause"],
             ["N  /  P", "Next / Previous track"],
+            ["S", "Toggle shuffle"],
             ["R", "Cycle repeat mode"],
             ["M", "Mute / Unmute"],
             ["V", "Cycle waveform visualizer"],
@@ -1910,19 +1930,28 @@ CSS",
             self._controller.playTracks(self._results);
     }
 
+    private void playResultAtIndex(size_t idx) {
+        if (idx >= _results.length)
+            return;
+        if (_activePlaylistId.length > 0)
+            _controller.playTracks(_results, cast(ptrdiff_t) idx);
+        else
+            _controller.playTrack(_results[idx]);
+    }
+
     private extern (C) static void onResultActivated(gpointer, gpointer row, gpointer ud) {
         auto self = cast(MainWindow) ud;
         if (self is null || row is null)
             return;
         int idx = gtk_list_box_row_get_index(row);
-        if (idx >= 0 && idx < cast(int) self._results.length)
-            self._controller.playTrack(self._results[idx]);
+        if (idx >= 0)
+            self.playResultAtIndex(cast(size_t) idx);
     }
 
     private extern (C) static void onPlayResultClicked(gpointer, gpointer ud) {
         auto act = cast(RowAction) ud;
-        if (act !is null && act.index < act.win._results.length)
-            act.win._controller.playTrack(act.win._results[act.index]);
+        if (act !is null)
+            act.win.playResultAtIndex(act.index);
     }
 
     private extern (C) static void onEnqueueResultClicked(gpointer, gpointer ud) {
@@ -1974,6 +2003,12 @@ CSS",
         auto self = cast(MainWindow) ud;
         if (self !is null)
             self._controller.cycleRepeatMode();
+    }
+
+    private extern (C) static void onShuffleClicked(gpointer, gpointer ud) {
+        auto self = cast(MainWindow) ud;
+        if (self !is null)
+            self._controller.toggleShuffle();
     }
 
     private extern (C) static void onMuteClicked(gpointer, gpointer ud) {
@@ -2057,6 +2092,9 @@ CSS",
                 return 1;
             case GDK_KEY_r:
                 self._controller.cycleRepeatMode();
+                return 1;
+            case GDK_KEY_s:
+                self._controller.toggleShuffle();
                 return 1;
             case GDK_KEY_m:
                 self.toggleMute();

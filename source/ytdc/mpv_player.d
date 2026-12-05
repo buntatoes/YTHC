@@ -33,7 +33,6 @@ final class MpvPlayer {
     private double _volume = 80.0;
     private double _position = 0.0;
     private double _duration = 0.0;
-    private bool _suppressNextEof = false;
 
     void delegate(PlaybackState) onStateChange;
     void delegate(double, double) onTimeUpdate;
@@ -101,7 +100,6 @@ final class MpvPlayer {
     void loadUrl(string url) {
         ensureStarted();
         synchronized (_stateMutex) {
-            _suppressNextEof = (_state != PlaybackState.stopped);
             _position = 0.0;
             _duration = 0.0;
         }
@@ -138,7 +136,6 @@ final class MpvPlayer {
         if (!isRunning())
             return;
         synchronized (_stateMutex) {
-            _suppressNextEof = (_state != PlaybackState.stopped);
             _position = 0.0;
             _duration = 0.0;
         }
@@ -416,14 +413,6 @@ final class MpvPlayer {
     }
 
     private void handleEndFile(string reason) {
-        bool suppressed = false;
-        synchronized (_stateMutex) {
-            suppressed = _suppressNextEof;
-            _suppressNextEof = false;
-        }
-        if (suppressed)
-            return;
-
         if (reason == "eof") {
             updateState(PlaybackState.stopped);
             if (onTrackEnd !is null)
