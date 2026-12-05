@@ -1,0 +1,26 @@
+{
+  "name": "ytdc",
+  "description": "Native Wayland YouTube Music player written in D with GTK4, mpv JSON IPC, yt-dlp, and MPRIS2.",
+  "license": "MIT",
+  "targetType": "executable",
+  "targetName": "ytdc",
+  "targetPath": "build",
+  "sourcePaths": ["source"],
+  "mainSourceFile": "source/app.d",
+  "preBuildCommands": [
+    "$PACKAGE_DIR/bin/build-shim"
+  ],
+  "lflags": [
+    "$PACKAGE_DIR/build/mpris_shim.o",
+    "$PACKAGE_DIR/build/desktop_shim.o",
+    "$PACKAGE_DIR/build/audio_tap_shim.o",
+    "-lgtk-4",
+    "-lgio-2.0",
+    "-lgobject-2.0",
+    "-lglib-2.0",
+    "-lcairo",
+    "-lcurl",
+    "-lpulse-simple",
+    "-lpulse"
+  ]
+}

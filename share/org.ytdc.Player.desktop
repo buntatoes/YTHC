@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=YTDC
+GenericName=Music Player
+Comment=YouTube Music player
+Exec=ytdc
+Icon=ytdc
+Terminal=false
+Categories=Audio;Music;Player;AudioVideo;
+Keywords=YTDC;YouTube;Music;Player;
+StartupNotify=true
+StartupWMClass=org.ytdc.Player
+DBusActivatable=false

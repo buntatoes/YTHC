@@ -1,0 +1,7 @@
+/build/
+/.dub/
+*.o
+*.a
+/ytdc
+/ytdc-test-*
+.DS_Store

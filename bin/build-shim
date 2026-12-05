@@ -1,0 +1,8 @@
+#!/bin/bash
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+mkdir -p "$root/build"
+cc -O2 -Wall -Wextra -fPIC -c "$root/c/mpris_shim.c" -o "$root/build/mpris_shim.o" $(pkg-config --cflags gio-2.0)
+cc -O2 -Wall -Wextra -fPIC -c "$root/c/desktop_shim.c" -o "$root/build/desktop_shim.o" $(pkg-config --cflags gio-2.0)
+cc -O2 -Wall -Wextra -fPIC -c "$root/c/audio_tap_shim.c" -o "$root/build/audio_tap_shim.o" $(pkg-config --cflags libpulse-simple)

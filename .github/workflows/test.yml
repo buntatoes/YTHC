@@ -1,0 +1,29 @@
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install dependencies
+        run: pacman -Syu --noconfirm --needed base-devel ldc dub pkgconf gtk4 glib2 curl dbus mpv yt-dlp
+
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: ./bin/build
+
+      - name: Test
+        run: dbus-run-session -- ./bin/test
