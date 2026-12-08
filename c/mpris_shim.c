@@ -16,7 +16,7 @@ typedef struct {
     void (*on_seek)(int64_t offset_us, void *userdata);
     void (*on_set_position)(int64_t pos_us, void *userdata);
     void *userdata;
-} YtdcMprisCallbacks;
+} YthcMprisCallbacks;
 
 typedef struct {
     guint owner_id;
@@ -24,7 +24,7 @@ typedef struct {
     guint player_reg_id;
     GDBusConnection *connection;
     GDBusNodeInfo *introspection_data;
-    YtdcMprisCallbacks callbacks;
+    YthcMprisCallbacks callbacks;
     char *playback_status;
     double volume;
     int64_t position_us;
@@ -36,7 +36,7 @@ typedef struct {
     char *art_url;
     int64_t length_us;
     GMutex lock;
-} YtdcMpris;
+} YthcMpris;
 
 static const gchar MPRIS_XML[] =
     "<node>"
@@ -80,7 +80,7 @@ static char *dup_or_empty(const char *s) {
     return g_strdup(s ? s : "");
 }
 
-static GVariant *build_metadata_locked(YtdcMpris *m) {
+static GVariant *build_metadata_locked(YthcMpris *m) {
     GVariantBuilder builder;
     g_variant_builder_init(&builder, G_VARIANT_TYPE("a{sv}"));
 
@@ -122,7 +122,7 @@ static void handle_root_method(
     (void)interface_name;
     (void)parameters;
 
-    YtdcMpris *m = (YtdcMpris *)user_data;
+    YthcMpris *m = (YthcMpris *)user_data;
     if (g_strcmp0(method_name, "Raise") == 0) {
         if (m->callbacks.on_raise)
             m->callbacks.on_raise(m->callbacks.userdata);
@@ -159,9 +159,9 @@ static GVariant *handle_root_get_property(
     if (g_strcmp0(property_name, "HasTrackList") == 0)
         return g_variant_new_boolean(FALSE);
     if (g_strcmp0(property_name, "Identity") == 0)
-        return g_variant_new_string("YTDC");
+        return g_variant_new_string("YTHC");
     if (g_strcmp0(property_name, "DesktopEntry") == 0)
-        return g_variant_new_string("org.ytdc.Player");
+        return g_variant_new_string("org.ythc.Player");
     if (g_strcmp0(property_name, "SupportedUriSchemes") == 0) {
         const gchar *schemes[] = {"https", NULL};
         return g_variant_new_strv(schemes, -1);
@@ -188,7 +188,7 @@ static void handle_player_method(
     (void)object_path;
     (void)interface_name;
 
-    YtdcMpris *m = (YtdcMpris *)user_data;
+    YthcMpris *m = (YthcMpris *)user_data;
     if (g_strcmp0(method_name, "Next") == 0) {
         if (m->callbacks.on_next)
             m->callbacks.on_next(m->callbacks.userdata);
@@ -241,7 +241,7 @@ static GVariant *handle_player_get_property(
     (void)interface_name;
     (void)error;
 
-    YtdcMpris *m = (YtdcMpris *)user_data;
+    YthcMpris *m = (YthcMpris *)user_data;
     g_mutex_lock(&m->lock);
 
     GVariant *res = NULL;
@@ -292,7 +292,7 @@ static gboolean handle_player_set_property(
     (void)interface_name;
     (void)error;
 
-    YtdcMpris *m = (YtdcMpris *)user_data;
+    YthcMpris *m = (YthcMpris *)user_data;
     if (g_strcmp0(property_name, "Volume") == 0) {
         double v = g_variant_get_double(value);
         if (v < 0.0) v = 0.0;
@@ -323,7 +323,7 @@ static const GDBusInterfaceVTable PLAYER_VTABLE = {
 
 static void on_bus_acquired(GDBusConnection *connection, const gchar *name, gpointer user_data) {
     (void)name;
-    YtdcMpris *m = (YtdcMpris *)user_data;
+    YthcMpris *m = (YthcMpris *)user_data;
     m->connection = connection;
 
     if (!m->introspection_data)
@@ -350,8 +350,8 @@ static void on_bus_acquired(GDBusConnection *connection, const gchar *name, gpoi
     );
 }
 
-YtdcMpris *ytdc_mpris_new(const YtdcMprisCallbacks *callbacks) {
-    YtdcMpris *m = g_new0(YtdcMpris, 1);
+YthcMpris *ythc_mpris_new(const YthcMprisCallbacks *callbacks) {
+    YthcMpris *m = g_new0(YthcMpris, 1);
     g_mutex_init(&m->lock);
     m->callbacks = *callbacks;
     m->playback_status = g_strdup("Stopped");
@@ -360,7 +360,7 @@ YtdcMpris *ytdc_mpris_new(const YtdcMprisCallbacks *callbacks) {
     return m;
 }
 
-int ytdc_mpris_start(YtdcMpris *m) {
+int ythc_mpris_start(YthcMpris *m) {
     if (!m)
         return 0;
     if (m->owner_id != 0)
@@ -368,7 +368,7 @@ int ytdc_mpris_start(YtdcMpris *m) {
 
     m->owner_id = g_bus_own_name(
         G_BUS_TYPE_SESSION,
-        "org.mpris.MediaPlayer2.ytdc",
+        "org.mpris.MediaPlayer2.ythc",
         G_BUS_NAME_OWNER_FLAGS_NONE,
         on_bus_acquired,
         NULL,
@@ -379,8 +379,8 @@ int ytdc_mpris_start(YtdcMpris *m) {
     return m->owner_id != 0 ? 1 : 0;
 }
 
-void ytdc_mpris_update(
-    YtdcMpris *m,
+void ythc_mpris_update(
+    YthcMpris *m,
     const char *status,
     double volume,
     int64_t position_us,
@@ -447,7 +447,7 @@ void ytdc_mpris_update(
     }
 }
 
-void ytdc_mpris_update_position(YtdcMpris *m, int64_t position_us) {
+void ythc_mpris_update_position(YthcMpris *m, int64_t position_us) {
     if (!m)
         return;
     g_mutex_lock(&m->lock);
@@ -455,7 +455,7 @@ void ytdc_mpris_update_position(YtdcMpris *m, int64_t position_us) {
     g_mutex_unlock(&m->lock);
 }
 
-void ytdc_mpris_stop(YtdcMpris *m) {
+void ythc_mpris_stop(YthcMpris *m) {
     if (!m)
         return;
 
@@ -477,10 +477,10 @@ void ytdc_mpris_stop(YtdcMpris *m) {
     }
 }
 
-void ytdc_mpris_free(YtdcMpris *m) {
+void ythc_mpris_free(YthcMpris *m) {
     if (!m)
         return;
-    ytdc_mpris_stop(m);
+    ythc_mpris_stop(m);
     if (m->introspection_data) {
         g_dbus_node_info_unref(m->introspection_data);
         m->introspection_data = NULL;

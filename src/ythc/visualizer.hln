@@ -1,0 +1,268 @@
+# Real-time PipeWire/PulseAudio monitor capture + smoothed waveform & 24-band Goertzel spectrum DSP.
+
+import "std/math" as math
+import "std/sync" as sync
+import "std/thread" as thread
+import "std/time" as time
+
+extern "C" def ythc_audio_tap_open() -> Ptr[Void]? = "ythc_audio_tap_open"
+extern "C" def ythc_audio_tap_read(handle: Ptr[Void], samples: Ptr[F32], count: Usize) -> I32 = "ythc_audio_tap_read"
+extern "C" def ythc_audio_tap_close(handle: Ptr[Void]) -> Void = "ythc_audio_tap_close"
+
+const viz_capture_samples: Usize = 512
+const viz_wave_points: Usize = 96
+const viz_bar_count: Usize = 24
+const viz_pi: F64 = 3.14159265358979323846
+
+struct VizSnapshot
+  points: StaticArray[F32, 96]
+  bars: StaticArray[F32, 24]
+  rms: F64
+  phase: F64
+end
+
+def goertzel_coeff(band_idx: Usize) -> F64
+  # Logarithmically spaced center frequencies from ~65 Hz to ~10.5 kHz at 44100 Hz.
+  t = band_idx.to_f64 / (viz_bar_count - 1).to_f64
+  freq = 65.0 * math.pow_f64(160.0, t)
+  omega = 2.0 * viz_pi * freq / 44100.0
+  2.0 * math.cos(omega)
+end
+
+class AudioVisualizer
+  lock: SpinLock
+  running: AtomicBool
+  worker: Thread?
+  points: StaticArray[F32, 96]
+  bars: StaticArray[F32, 24]
+  coeffs: StaticArray[F64, 24]
+  rms: F64
+  phase: F64
+
+  def initialize()
+    @lock = SpinLock.zero()
+    @running = AtomicBool.new(0)
+    @worker = nil
+    @points = StaticArray[F32, 96].zero()
+    @bars = StaticArray[F32, 24].zero()
+    @coeffs = StaticArray[F64, 24].zero()
+    bi: Usize = 0
+    while bi < viz_bar_count
+      @coeffs[bi] = goertzel_coeff(bi)
+      bi += 1
+    end
+    @rms = 0.0
+    @phase = 0.0
+  end
+
+  def start() -> Void
+    if @running.swap(true)
+      return
+    end
+    self_ref = self
+    @worker = thread.spawn(fn() do
+      self_ref.capture_loop()
+    end)
+  end
+
+  def stop() -> Void
+    @running.store(false)
+    wt = @worker
+    if wt != nil
+      _ = wt.join()
+      @worker = nil
+    end
+  end
+
+  def process_frame(raw: Ptr[F32], raw_len: Usize) -> Void
+    if raw_len < viz_wave_points
+      return
+    end
+
+    sum: F64 = 0.0
+    sum_sq: F64 = 0.0
+    ri: Usize = 0
+    while ri < raw_len
+      s = raw[ri].to_f64
+      sum += s
+      sum_sq += s * s
+      ri += 1
+    end
+    mean = (sum / raw_len.to_f64).to_f32
+    rms_val = math.sqrt(sum_sq / raw_len.to_f64)
+
+    # Zero-crossing stabilization in first third of buffer
+    start_idx: Usize = 0
+    search_limit = raw_len / 3
+    si: Usize = 1
+    while si < search_limit
+      prev = raw[si - 1] - mean
+      cur = raw[si] - mean
+      if prev <= 0.0.to_f32 and cur > 0.0.to_f32
+        start_idx = si
+        break
+      end
+      si += 1
+    end
+    if (raw_len - start_idx) < viz_wave_points
+      start_idx = 0
+    end
+
+    next_pts = StaticArray[F32, 96].zero()
+    step_len = (raw_len - start_idx) / viz_wave_points
+    if step_len == 0
+      step_len = 1
+    end
+
+    i: Usize = 0
+    while i < viz_wave_points
+      base = start_idx + i * step_len
+      avg: F32 = 0.0.to_f32
+      cnt: Usize = 0
+      k: Usize = 0
+      while k < step_len
+        if base + k < raw_len
+          avg += raw[base + k] - mean
+          cnt += 1
+        end
+        k += 1
+      end
+      sample: F32 = 0.0.to_f32
+      if cnt > 0
+        sample = avg / cnt.to_f32
+      end
+      t = i.to_f64 / (viz_wave_points - 1).to_f64
+      s_env = math.sin(viz_pi * t)
+      env = 0.0
+      if s_env > 0.0
+        env = math.pow_f64(s_env, 1.15)
+      end
+      scaled = (sample.to_f64 * 2.6 * env).to_f32
+      if scaled > 1.0.to_f32
+        scaled = 1.0.to_f32 - (0.3.to_f32 / (scaled + 0.3.to_f32))
+      elsif scaled < -1.0.to_f32
+        scaled = -1.0.to_f32 + (0.3.to_f32 / (-scaled + 0.3.to_f32))
+      end
+      if scaled > 1.0.to_f32
+        scaled = 1.0.to_f32
+      elsif scaled < -1.0.to_f32
+        scaled = -1.0.to_f32
+      end
+      next_pts[i] = scaled
+      i += 1
+    end
+
+    # Compute 24 Goertzel frequency energy bands over first 256 samples (Hann windowed)
+    win_n = raw_len
+    if win_n > 256
+      win_n = 256
+    end
+    next_bars = StaticArray[F32, 24].zero()
+    bi: Usize = 0
+    while bi < viz_bar_count
+      coeff = @coeffs[bi]
+      q1: F64 = 0.0
+      q2: F64 = 0.0
+      wi: Usize = 0
+      while wi < win_n
+        wt = 0.5 * (1.0 - math.cos(2.0 * viz_pi * wi.to_f64 / (win_n - 1).to_f64))
+        x = (raw[wi] - mean).to_f64 * wt
+        q0 = coeff * q1 - q2 + x
+        q2 = q1
+        q1 = q0
+        wi += 1
+      end
+      power = q1 * q1 + q2 * q2 - coeff * q1 * q2
+      if power < 0.0
+        power = 0.0
+      end
+      mag = math.sqrt(power) / (win_n.to_f64 * 0.25)
+      # Slight treble boost for visual balance
+      tilt = 0.85 + 0.9 * (bi.to_f64 / (viz_bar_count - 1).to_f64)
+      val = mag * tilt * 2.2
+      val = val / (1.0 + val * 0.65)
+      if val > 1.0
+        val = 1.0
+      elsif val < 0.0
+        val = 0.0
+      end
+      next_bars[bi] = val.to_f32
+      bi += 1
+    end
+
+    clamped_rms = rms_val * 3.5
+    if clamped_rms > 1.0
+      clamped_rms = 1.0
+    elsif clamped_rms < 0.0
+      clamped_rms = 0.0
+    end
+
+    @lock.lock()
+    wi = 0
+    while wi < viz_wave_points
+      @points[wi] = @points[wi] * 0.52.to_f32 + next_pts[wi] * 0.48.to_f32
+      wi += 1
+    end
+    bi = 0
+    while bi < viz_bar_count
+      # Fast attack, smooth decay on spectrum bars
+      cur_b = @bars[bi]
+      nxt_b = next_bars[bi]
+      if nxt_b > cur_b
+        @bars[bi] = cur_b * 0.35.to_f32 + nxt_b * 0.65.to_f32
+      else
+        @bars[bi] = cur_b * 0.78.to_f32 + nxt_b * 0.22.to_f32
+      end
+      bi += 1
+    end
+    @rms = @rms * 0.72 + clamped_rms * 0.28
+    @phase += 0.075 + @rms * 0.08
+    @lock.unlock()
+  end
+
+  def decay_frame() -> Void
+    @lock.lock()
+    i: Usize = 0
+    while i < viz_wave_points
+      @points[i] = @points[i] * 0.84.to_f32
+      i += 1
+    end
+    bi: Usize = 0
+    while bi < viz_bar_count
+      @bars[bi] = @bars[bi] * 0.85.to_f32
+      bi += 1
+    end
+    @rms = @rms * 0.85
+    @phase += 0.035
+    @lock.unlock()
+  end
+
+  def snapshot() -> VizSnapshot
+    @lock.lock()
+    snap = VizSnapshot.new(@points, @bars, @rms, @phase)
+    @lock.unlock()
+    snap
+  end
+
+  def capture_loop() -> Void
+    buf = StaticArray[F32, 512].zero()
+    while @running.load()
+      h_opt = ythc_audio_tap_open()
+      if h_opt == nil
+        time.sleep_ms(250)
+        next
+      end
+      h: Ptr[Void] = h_opt
+      while @running.load()
+        if ythc_audio_tap_read(h, &buf[0], viz_capture_samples) < 0
+          break
+        end
+        self.process_frame(&buf[0], viz_capture_samples)
+      end
+      ythc_audio_tap_close(h)
+      if @running.load()
+        time.sleep_ms(200)
+      end
+    end
+  end
+end

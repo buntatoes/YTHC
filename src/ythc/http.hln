@@ -1,0 +1,118 @@
+# HTTP client helpers and injectable request callbacks built on std/http.
+
+import "std/http" as http
+import "std/map" as map
+import "std/result" as result
+
+class HttpRes
+  status_code: I32
+  body: String
+  status_message: String
+
+  def initialize(@status_code: I32, @body: String, @status_message: String)
+  end
+end
+
+class HttpBytesRes
+  status_code: I32
+  bytes: Array[U8]
+
+  def initialize(@status_code: I32, @bytes: Array[U8])
+  end
+end
+
+def hex_upper(v: U8) -> U8
+  if v < 10
+    return '0' + v
+  end
+  'A' + (v - 10)
+end
+
+def is_unreserved_uri(b: U8) -> Bool
+  if b >= 'A' and b <= 'Z'
+    return true
+  end
+  if b >= 'a' and b <= 'z'
+    return true
+  end
+  if b >= '0' and b <= '9'
+    return true
+  end
+  b == '-' or b == '_' or b == '.' or b == '~'
+end
+
+def url_encode_component(s: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    b = s[i]
+    if is_unreserved_uri(b)
+      out.push(b)
+    else
+      out.push('%')
+      out.push(hex_upper((b >> 4) & 0x0F))
+      out.push(hex_upper(b & 0x0F))
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def encode_form(fields: StrMap) -> String
+  keys = fields.all_keys()
+  if keys.len == 0
+    return ""
+  end
+  acc = ""
+  i: Usize = 0
+  while i < keys.len
+    k = keys[i]
+    v = fields.get(k) ?? ""
+    part = "#{url_encode_component(k)}=#{url_encode_component(v)}"
+    if i == 0
+      acc = part
+    else
+      acc = "#{acc}&#{part}"
+    end
+    i += 1
+  end
+  acc
+end
+
+def str_to_bytes(s: String) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+  out
+end
+
+def default_http_post(url: String, body_data: String, headers: StrMap) -> Result[HttpRes, String]
+  ctype = headers.get("Content-Type") ?? "application/json"
+  raw = str_to_bytes(body_data)
+  r = http.request_url("POST", url, raw.as_slice, ctype, headers, 15000, 5, false)
+  match r
+  when .ok(resp)
+    msg = resp.reason
+    if msg.len == 0
+      msg = "#{resp.status}"
+    end
+    return Result[HttpRes, String].ok(HttpRes.new(resp.status, resp.body, msg))
+  when .err(e)
+    return Result[HttpRes, String].err(e)
+  end
+  Result[HttpRes, String].err("HTTP POST failed")
+end
+
+def default_http_get(url: String) -> Result[HttpBytesRes, String]
+  r = http.get(url, 10000)
+  match r
+  when .ok(resp)
+    return Result[HttpBytesRes, String].ok(HttpBytesRes.new(resp.status, resp.body_bytes))
+  when .err(e)
+    return Result[HttpBytesRes, String].err(e)
+  end
+  Result[HttpBytesRes, String].err("HTTP GET failed")
+end

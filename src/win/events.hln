@@ -1,0 +1,116 @@
+# Shared @[nogc] window input events, cursor shapes, display backend enum,
+# and raw ARGB8888 pixel buffer handle.
+
+@[repr(U32)]
+enum DisplayBackend
+  auto = 0
+  wayland = 1
+  x11 = 2
+end
+
+@[repr(U32)]
+enum CursorShape
+  default = 0
+  pointer = 1
+  text = 2
+end
+
+struct WinPixelBuffer
+  pixels: Ptr[U32]?
+  width: I32
+  height: I32
+  scale_x120: I32
+end
+
+struct WinKeyPress
+  ch: U8
+  ctrl: Bool
+  shift: Bool
+end
+
+struct WinInput
+  mouse_x: I32
+  mouse_y: I32
+  mouse_down: Bool
+  mouse_pressed: Bool
+  mouse_released: Bool
+  scroll_y: I32
+  shift_down: Bool
+  ctrl_down: Bool
+  key_chars: StaticArray[U8, 32]
+  key_char_count: Usize
+  key_events: StaticArray[WinKeyPress, 16]
+  key_event_count: Usize
+  backspace_count: U32
+  enter_pressed: Bool
+  escape_pressed: Bool
+  tab_pressed: Bool
+  f1_pressed: Bool
+  up_pressed: Bool
+  down_pressed: Bool
+  left_pressed: Bool
+  right_pressed: Bool
+end
+
+@[nogc]
+def win_input_empty() -> WinInput
+  WinInput.zero()
+end
+
+@[nogc]
+def win_input_clear_edges(inp: Ptr[WinInput]) -> Void
+  inp.mouse_pressed = false
+  inp.mouse_released = false
+  inp.scroll_y = 0
+  inp.key_char_count = 0
+  inp.key_event_count = 0
+  inp.backspace_count = 0
+  inp.enter_pressed = false
+  inp.escape_pressed = false
+  inp.tab_pressed = false
+  inp.f1_pressed = false
+  inp.up_pressed = false
+  inp.down_pressed = false
+  inp.left_pressed = false
+  inp.right_pressed = false
+end
+
+@[nogc]
+def win_input_push_char(inp: Ptr[WinInput], ch: U8) -> Void
+  if ch >= 32 and ch <= 126 and inp.key_char_count < 32
+    inp.key_chars[inp.key_char_count] = ch
+    inp.key_char_count = inp.key_char_count + 1
+  end
+end
+
+@[nogc]
+def win_input_push_key(inp: Ptr[WinInput], ch: U8, ctrl: Bool, shift: Bool) -> Void
+  if ch >= 32 and ch <= 126 and inp.key_event_count < 16
+    inp.key_events[inp.key_event_count] = WinKeyPress.new(ch, ctrl, shift)
+    inp.key_event_count = inp.key_event_count + 1
+  end
+end
+
+@[nogc]
+def win_cursor_wayland_shape(shape: CursorShape) -> U32
+  match shape
+  when .pointer
+    4
+  when .text
+    9
+  else
+    1
+  end
+end
+
+@[nogc]
+def win_cursor_x11_glyph(shape: CursorShape) -> U32
+  match shape
+  when .pointer
+    60
+  when .text
+    152
+  else
+    68
+  end
+end

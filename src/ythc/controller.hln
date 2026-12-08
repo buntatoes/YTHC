@@ -1,0 +1,1218 @@
+# Coordinates search, stream resolution, queue navigation, mpv playback, auth, and MPRIS2 state.
+
+import "std/map" as map
+import "std/result" as result
+import "std/str" as str
+import "std/thread" as thread
+import "std/time" as time
+import "ythc/auth"
+import "ythc/innertube"
+import "ythc/models"
+import "ythc/mpv_player"
+import "ythc/mpris"
+import "ythc/platform"
+import "ythc/queue"
+import "ythc/stream_resolver"
+
+@[repr(U32)]
+enum AccountState
+  signed_out = 0
+  waiting = 1
+  signed_in = 2
+end
+
+def compact_alnum_lower(text: String) -> String
+  low = str.to_lower(text)
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < low.len
+    c = low[i]
+    if (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9')
+      out.push(c)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def build_fallback_query(orig: Track) -> String
+  title = str.trim(orig.title)
+  if title.len == 0
+    return ""
+  end
+  artist = str.trim(orig.artist)
+  if artist.len > 0 and str.to_lower(artist) != "unknown artist"
+    return "#{title} #{artist}"
+  end
+  title
+end
+
+class ScoredCandidate
+  track: Track
+  score: I32
+  order: Usize
+
+  def initialize(@track: Track, @score: I32, @order: Usize)
+  end
+end
+
+def rank_fallback_candidates(orig: Track, candidates: Array[Track]) -> Array[Track]
+  orig_title = compact_alnum_lower(orig.title)
+  orig_artist = compact_alnum_lower(orig.artist)
+  has_orig_artist = orig_artist.len > 0 and orig_artist != "unknownartist"
+  lower_orig = str.to_lower(orig.title)
+
+  alt_tags = Array[String].new()
+  alt_tags.push("live")
+  alt_tags.push("cover")
+  alt_tags.push("karaoke")
+  alt_tags.push("instrumental")
+  alt_tags.push("nightcore")
+  alt_tags.push("slowed")
+  alt_tags.push("reverb")
+
+  list = Array[ScoredCandidate].new()
+  idx: Usize = 0
+  while idx < candidates.len
+    cand = candidates[idx]
+    if cand.id.len == 0 or cand.id == orig.id
+      idx += 1
+      next
+    end
+    score: I32 = 0
+    cand_title = compact_alnum_lower(cand.title)
+    cand_artist = compact_alnum_lower(cand.artist)
+
+    if orig_title.len > 0
+      if cand_title == orig_title
+        score += 100
+      elsif str.contains(cand_title, orig_title) or str.contains(orig_title, cand_title)
+        score += 70
+      end
+    end
+
+    if has_orig_artist and cand_artist.len > 0
+      if cand_artist == orig_artist
+        score += 80
+      elsif str.contains(cand_artist, orig_artist) or str.contains(orig_artist, cand_artist)
+        score += 55
+      end
+    end
+
+    if orig.duration_seconds > 0 and cand.duration_seconds > 0
+      diff = orig.duration_seconds - cand.duration_seconds
+      if diff < 0
+        diff = 0 - diff
+      end
+      if diff <= 3
+        score += 50
+      elsif diff <= 10
+        score += 25
+      elsif diff > 60
+        score -= 40
+      end
+    end
+
+    lower_cand = str.to_lower(cand.title)
+    ti: Usize = 0
+    while ti < alt_tags.len
+      tag = alt_tags[ti]
+      if str.contains(lower_cand, tag) and !str.contains(lower_orig, tag)
+        score -= 50
+      end
+      ti += 1
+    end
+
+    list.push(ScoredCandidate.new(cand, score, idx))
+    idx += 1
+  end
+
+  # Insertion sort by (score desc, order asc)
+  si: Usize = 1
+  while si < list.len
+    cur = list[si]
+    sj = si
+    while sj > 0
+      prev = list[sj - 1]
+      move_left = false
+      if cur.score > prev.score
+        move_left = true
+      elsif cur.score == prev.score and cur.order < prev.order
+        move_left = true
+      end
+      if !move_left
+        break
+      end
+      list[sj] = prev
+      sj -= 1
+    end
+    list[sj] = cur
+    si += 1
+  end
+
+  out = Array[Track].new()
+  oi: Usize = 0
+  while oi < list.len
+    out.push(list[oi].track)
+    oi += 1
+  end
+  out
+end
+
+class BoolBox
+  val: Bool
+  def initialize(@val: Bool = false)
+  end
+end
+
+class Controller
+  session: AuthSession
+  device_flow: DeviceFlow
+  client: InnerTubeClient
+  resolver: StreamResolver
+  player: MpvPlayer
+  queue: PlaybackQueue
+  mpris: MprisService?
+  enable_mpris: Bool
+
+  gen_mtx: Mutex
+  play_generation: U64
+  browse_generation: U64
+  signing_in: Bool
+  auth_cancel: Bool
+  active_track: Track?
+  pending_original: Track?
+  pending_fallbacks: Array[Track]
+  has_started_audio: Bool
+  fallback_attempted: Bool
+  fallback_cache: StrKeyMap[Track]
+
+  on_search_results: (Fn(Array[Track]) -> Void)?
+  on_playlists: (Fn(Array[Playlist]) -> Void)?
+  on_playlist_tracks: (Fn(Playlist, Array[Track]) -> Void)?
+  on_queue_changed: (Fn(Array[Track], I64) -> Void)?
+  on_loading: (Fn(Track) -> Void)?
+  on_track_started: (Fn(Track) -> Void)?
+  on_state_changed: (Fn(PlaybackState, Track?) -> Void)?
+  on_time_updated: (Fn(F64, F64) -> Void)?
+  on_repeat_changed: (Fn(RepeatMode) -> Void)?
+  on_shuffle_changed: (Fn(Bool) -> Void)?
+  on_error: (Fn(String) -> Void)?
+  on_auth_prompt: (Fn(String, String) -> Void)?
+  on_auth_changed: (Fn(Bool) -> Void)?
+  on_auth_error: (Fn(String) -> Void)?
+  on_raise_requested: (Fn() -> Void)?
+  on_quit_requested: (Fn() -> Void)?
+
+  def initialize(
+    client: InnerTubeClient? = nil,
+    resolver: StreamResolver? = nil,
+    player: MpvPlayer? = nil,
+    queue: PlaybackQueue? = nil,
+    mpris: MprisService? = nil,
+    enable_mpris: Bool = true,
+    session: AuthSession? = nil,
+    device_flow: DeviceFlow? = nil
+  )
+    if device_flow != nil
+      @device_flow = device_flow
+    else
+      @device_flow = DeviceFlow.new()
+    end
+    if session != nil
+      @session = session
+    else
+      @session = AuthSession.new(SessionStore.new(), @device_flow)
+    end
+    if resolver != nil
+      @resolver = resolver
+    else
+      @resolver = StreamResolver.new()
+    end
+    if player != nil
+      @player = player
+    else
+      @player = MpvPlayer.new()
+    end
+    if queue != nil
+      @queue = queue
+    else
+      @queue = PlaybackQueue.new()
+    end
+    @enable_mpris = enable_mpris
+    @gen_mtx = Mutex.new()
+    @play_generation = 0
+    @browse_generation = 0
+    @signing_in = false
+    @auth_cancel = false
+    @active_track = nil
+    @pending_original = nil
+    @pending_fallbacks = Array[Track].new()
+    @has_started_audio = false
+    @fallback_attempted = false
+    @fallback_cache = StrKeyMap[Track].new()
+
+    @on_search_results = nil
+    @on_playlists = nil
+    @on_playlist_tracks = nil
+    @on_queue_changed = nil
+    @on_loading = nil
+    @on_track_started = nil
+    @on_state_changed = nil
+    @on_time_updated = nil
+    @on_repeat_changed = nil
+    @on_shuffle_changed = nil
+    @on_error = nil
+    @on_auth_prompt = nil
+    @on_auth_changed = nil
+    @on_auth_error = nil
+    @on_raise_requested = nil
+    @on_quit_requested = nil
+
+    self_ref = self
+    if client != nil
+      @client = client
+    else
+      @client = InnerTubeClient.new(nil, fn() -> Result[String, String] do
+        self_ref.authorization_header()
+      end)
+    end
+
+    if mpris != nil
+      @mpris = mpris
+    elsif enable_mpris
+      @mpris = self.build_mpris()
+    else
+      @mpris = nil
+    end
+
+    self.wire_player_events()
+  end
+
+  def authorization_header() -> Result[String, String]
+    r = @session.authorization_header()
+    match r
+    when .ok(hdr)
+      return Result[String, String].ok(hdr)
+    when .err(msg)
+      cb_auth = @on_auth_changed
+      if cb_auth != nil
+        cb_auth(false)
+      end
+      cb_err = @on_error
+      if cb_err != nil
+        cb_err(msg)
+      end
+      return Result[String, String].err(msg)
+    end
+    Result[String, String].ok("")
+  end
+
+  def build_mpris() -> MprisService
+    svc = MprisService.new()
+    self_ref = self
+    svc.on_play_pause = fn() do
+      self_ref.toggle_pause()
+    end
+    svc.on_play = fn() do
+      self_ref.resume()
+    end
+    svc.on_pause = fn() do
+      self_ref.pause()
+    end
+    svc.on_next = fn() do
+      self_ref.next_track(true)
+    end
+    svc.on_previous = fn() do
+      self_ref.previous_track()
+    end
+    svc.on_stop = fn() do
+      self_ref.stop()
+    end
+    svc.on_quit = fn() do
+      cb = self_ref.on_quit_requested
+      if cb != nil
+        cb()
+      else
+        self_ref.stop()
+      end
+    end
+    svc.on_raise = fn() do
+      cb = self_ref.on_raise_requested
+      if cb != nil
+        cb()
+      end
+    end
+    svc.on_volume = fn(pct: F64) do
+      self_ref.set_volume(pct)
+    end
+    svc.on_seek = fn(offset: F64) do
+      self_ref.seek_relative(offset)
+    end
+    svc.on_set_position = fn(pos: F64) do
+      self_ref.seek(pos)
+    end
+    svc
+  end
+
+  def wire_player_events() -> Void
+    self_ref = self
+    @player.on_state_change = fn(st: PlaybackState) do
+      cur = self_ref.queue.current_track()
+      cb = self_ref.on_state_changed
+      if cb != nil
+        cb(st, cur)
+      end
+      self_ref.sync_mpris(st, cur)
+    end
+
+    @player.on_time_update = fn(pos: F64, dur: F64) do
+      if pos > 0.2
+        self_ref.gen_mtx.lock()
+        self_ref.has_started_audio = true
+        self_ref.gen_mtx.unlock()
+      end
+      cb = self_ref.on_time_updated
+      if cb != nil
+        cb(pos, dur)
+      end
+      if self_ref.enable_mpris
+        m_opt = self_ref.mpris
+        if m_opt != nil
+          m_opt.update_position(pos)
+        end
+      end
+    end
+
+    @player.on_track_end = fn() do
+      self_ref.next_track(false)
+    end
+
+    @player.on_error = fn(msg: String) do
+      if self_ref.try_recover_playback_error()
+        return
+      end
+      cb = self_ref.on_error
+      if cb != nil
+        cb(msg)
+      end
+    end
+  end
+
+  def start() -> Void
+    if @enable_mpris
+      m_opt = @mpris
+      if m_opt != nil
+        _ = m_opt.start()
+      end
+    end
+  end
+
+  def pump_mpris() -> Void
+    if @enable_mpris
+      m_opt = @mpris
+      if m_opt != nil
+        m_opt.dispatch_pending()
+      end
+    end
+  end
+
+  def auth_warning() -> String
+    @session.warning()
+  end
+
+  def account_state() -> AccountState
+    if @session.signed_in()
+      return AccountState.signed_in
+    end
+    @gen_mtx.lock()
+    w = @signing_in
+    @gen_mtx.unlock()
+    if w
+      return AccountState.waiting
+    end
+    AccountState.signed_out
+  end
+
+  def sign_in_cancelled() -> Bool
+    @gen_mtx.lock()
+    c = @auth_cancel or !@signing_in
+    @gen_mtx.unlock()
+    c
+  end
+
+  def finish_sign_in() -> Void
+    @gen_mtx.lock()
+    @signing_in = false
+    @gen_mtx.unlock()
+  end
+
+  def run_sign_in() -> Void
+    pr_res = @device_flow.start()
+    match pr_res
+    when .err(e)
+      self.finish_sign_in()
+      cb = @on_auth_error
+      if cb != nil
+        cb(e)
+      end
+      return
+    when .ok(prompt)
+      if self.sign_in_cancelled()
+        self.finish_sign_in()
+        return
+      end
+      cb_p = @on_auth_prompt
+      if cb_p != nil
+        cb_p(prompt.user_code, prompt.verification_url)
+      end
+      _ = @device_flow.open_browser(prompt.verification_url)
+
+      interval_ms = prompt.interval * 1000
+      deadline_ms = time.monotonic_ms() + prompt.expires_in * 1000
+      while time.monotonic_ms() < deadline_ms
+        if self.sign_in_cancelled()
+          self.finish_sign_in()
+          return
+        end
+        waited: I64 = 0
+        while waited < interval_ms and !self.sign_in_cancelled()
+          time.sleep_ms(200)
+          waited += 200
+        end
+        if self.sign_in_cancelled()
+          self.finish_sign_in()
+          return
+        end
+
+        poll_res = @device_flow.poll(prompt)
+        match poll_res
+        when .err(pe)
+          self.finish_sign_in()
+          cb_e = @on_auth_error
+          if cb_e != nil
+            cb_e(pe)
+          end
+          return
+        when .ok(pr)
+          if pr.outcome == PollOutcome.slow_down
+            interval_ms += 5000
+            next
+          elsif pr.outcome == PollOutcome.pending
+            next
+          end
+          @session.store_token(pr.token)
+          self.finish_sign_in()
+          cb_ok = @on_auth_changed
+          if cb_ok != nil
+            cb_ok(true)
+          end
+          return
+        end
+      end
+
+      self.finish_sign_in()
+      cb_exp = @on_auth_error
+      if cb_exp != nil
+        cb_exp("Sign-in timed out. Try again.")
+      end
+    end
+  end
+
+  def start_sign_in() -> Void
+    if @session.signed_in()
+      return
+    end
+    @gen_mtx.lock()
+    if @signing_in
+      @gen_mtx.unlock()
+      return
+    end
+    @signing_in = true
+    @auth_cancel = false
+    @gen_mtx.unlock()
+
+    self_ref = self
+    _ = thread.spawn(fn() do
+      self_ref.run_sign_in()
+    end)
+  end
+
+  def cancel_sign_in() -> Void
+    @gen_mtx.lock()
+    @auth_cancel = true
+    @signing_in = false
+    @gen_mtx.unlock()
+  end
+
+  def open_sign_in_page(url: String) -> Void
+    _ = @device_flow.open_browser(url)
+  end
+
+  def sign_out() -> Void
+    self.cancel_sign_in()
+    @session.clear()
+    cb = @on_auth_changed
+    if cb != nil
+      cb(false)
+    end
+  end
+
+  def shutdown() -> Void
+    m_opt = @mpris
+    if m_opt != nil
+      m_opt.stop()
+      m_opt.destroy()
+      @mpris = nil
+    end
+    @player.shutdown()
+  end
+
+  def sync_mpris(st: PlaybackState, tr: Track?) -> Void
+    if !@enable_mpris
+      return
+    end
+    m_opt = @mpris
+    if m_opt != nil
+      m_opt.update_playback(st, tr, @player.volume() / 100.0, @player.position())
+    end
+  end
+
+  def is_current_browse(gen: U64) -> Bool
+    @gen_mtx.lock()
+    ok = (gen == @browse_generation)
+    @gen_mtx.unlock()
+    ok
+  end
+
+  def is_current_play(gen: U64) -> Bool
+    @gen_mtx.lock()
+    ok = (gen == @play_generation)
+    @gen_mtx.unlock()
+    ok
+  end
+
+  def load_playlists_async() -> Void
+    if !@session.signed_in()
+      cb_pl = @on_playlists
+      if cb_pl != nil
+        cb_pl(Array[Playlist].new())
+      end
+      cb_err = @on_error
+      if cb_err != nil
+        cb_err("Sign in to see your playlists.")
+      end
+      return
+    end
+
+    self_ref = self
+    _ = thread.spawn(fn() do
+      r = self_ref.client.library_playlists()
+      match r
+      when .ok(list)
+        cb = self_ref.on_playlists
+        if cb != nil
+          cb(list)
+        end
+      when .err(e)
+        cb_e = self_ref.on_error
+        if cb_e != nil
+          cb_e("Couldn't load playlists: #{e}")
+        end
+      end
+    end)
+  end
+
+  def open_playlist_async(playlist: Playlist) -> Void
+    @gen_mtx.lock()
+    @browse_generation += 1
+    gen = @browse_generation
+    @gen_mtx.unlock()
+
+    self_ref = self
+    _ = thread.spawn(fn() do
+      emitted_first = BoolBox.new(false)
+      r = self_ref.client.playlist_tracks(playlist.id, fn(batch: Array[Track]) do
+        if emitted_first.val or batch.len == 0 or !self_ref.is_current_browse(gen)
+          return
+        end
+        emitted_first.val = true
+        cb = self_ref.on_playlist_tracks
+        if cb != nil
+          cb(playlist, batch)
+        end
+      end)
+      if !self_ref.is_current_browse(gen)
+        return
+      end
+      match r
+      when .ok(tracks)
+        cb = self_ref.on_playlist_tracks
+        if cb != nil
+          cb(playlist, tracks)
+        end
+      when .err(e)
+        cb_e = self_ref.on_error
+        if cb_e != nil
+          cb_e("Couldn't open that playlist: #{e}")
+        end
+      end
+    end)
+  end
+
+  def play_playlist_async(playlist: Playlist) -> Void
+    @gen_mtx.lock()
+    @browse_generation += 1
+    gen = @browse_generation
+    @gen_mtx.unlock()
+
+    self_ref = self
+    _ = thread.spawn(fn() do
+      started = BoolBox.new(false)
+      r = self_ref.client.playlist_tracks(playlist.id, fn(batch: Array[Track]) do
+        if batch.len == 0 or !self_ref.is_current_browse(gen)
+          return
+        end
+        if !started.val
+          started.val = true
+          self_ref.queue.replace_all(batch, 0)
+          cb_q = self_ref.on_queue_changed
+          if cb_q != nil
+            cb_q(self_ref.queue.tracks(), self_ref.queue.current_index())
+          end
+          cb_p = self_ref.on_playlist_tracks
+          if cb_p != nil
+            cb_p(playlist, batch)
+          end
+          self_ref.play_current_async()
+        else
+          bi: Usize = 0
+          while bi < batch.len
+            _ = self_ref.queue.append(batch[bi])
+            bi += 1
+          end
+        end
+      end)
+      if !self_ref.is_current_browse(gen)
+        return
+      end
+      match r
+      when .err(e)
+        cb_e = self_ref.on_error
+        if cb_e != nil
+          cb_e("Couldn't play that playlist: #{e}")
+        end
+      when .ok(tracks)
+        if tracks.len == 0
+          cb_e = self_ref.on_error
+          if cb_e != nil
+            cb_e("That playlist has no playable songs.")
+          end
+          return
+        end
+        if !started.val
+          self_ref.queue.replace_all(tracks, 0)
+          cb_q = self_ref.on_queue_changed
+          if cb_q != nil
+            cb_q(self_ref.queue.tracks(), self_ref.queue.current_index())
+          end
+          self_ref.play_current_async()
+        else
+          cb_q = self_ref.on_queue_changed
+          if cb_q != nil
+            cb_q(self_ref.queue.tracks(), self_ref.queue.current_index())
+          end
+        end
+        cb_p = self_ref.on_playlist_tracks
+        if cb_p != nil
+          cb_p(playlist, tracks)
+        end
+      end
+    end)
+  end
+
+  def search_async(query: String, songs_only: Bool = false) -> Void
+    self_ref = self
+    _ = thread.spawn(fn() do
+      pl_id = extract_playlist_id(query)
+      if pl_id.len > 0
+        pr = self_ref.client.playlist_tracks(pl_id)
+        match pr
+        when .ok(tracks)
+          cb_p = self_ref.on_playlist_tracks
+          if cb_p != nil
+            cb_p(Playlist.new(pl_id, "Playlist"), tracks)
+          end
+        when .err(e)
+          cb_e = self_ref.on_error
+          if cb_e != nil
+            cb_e("Search failed: #{e}")
+          end
+        end
+        return
+      end
+
+      sr = self_ref.client.search(query, songs_only)
+      match sr
+      when .ok(tracks)
+        cb_s = self_ref.on_search_results
+        if cb_s != nil
+          cb_s(tracks)
+        end
+      when .err(e)
+        cb_e = self_ref.on_error
+        if cb_e != nil
+          cb_e("Search failed: #{e}")
+        end
+      end
+    end)
+  end
+
+  def play_tracks(tracks: Array[Track], start_index: I64 = 0) -> Void
+    if tracks.len == 0
+      return
+    end
+    @queue.replace_all(tracks, start_index)
+    cb_q = @on_queue_changed
+    if cb_q != nil
+      cb_q(@queue.tracks(), @queue.current_index())
+    end
+    self.play_current_async()
+  end
+
+  def play_track(track: Track) -> Void
+    _ = @queue.replace_and_play(track)
+    cb_q = @on_queue_changed
+    if cb_q != nil
+      cb_q(@queue.tracks(), @queue.current_index())
+    end
+    self.play_current_async()
+  end
+
+  def enqueue_track(track: Track) -> Void
+    was_empty = @queue.empty()
+    _ = @queue.append(track)
+    cb_q = @on_queue_changed
+    if cb_q != nil
+      cb_q(@queue.tracks(), @queue.current_index())
+    end
+    if was_empty
+      self.play_current_async()
+    end
+  end
+
+  def play_queue_index(index: I64) -> Void
+    tr = @queue.play_at(index)
+    if tr == nil
+      return
+    end
+    cb_q = @on_queue_changed
+    if cb_q != nil
+      cb_q(@queue.tracks(), @queue.current_index())
+    end
+    self.play_current_async()
+  end
+
+  def remove_queue_index(index: I64) -> Void
+    old_idx = @queue.current_index()
+    rem = @queue.remove_at(index)
+    if rem == nil
+      return
+    end
+    cb_q = @on_queue_changed
+    if cb_q != nil
+      cb_q(@queue.tracks(), @queue.current_index())
+    end
+    if @queue.empty()
+      @player.stop()
+      self.sync_mpris(PlaybackState.stopped, nil)
+    elsif index == old_idx and @player.state() != PlaybackState.stopped
+      self.play_current_async()
+    end
+  end
+
+  def next_track(manual: Bool = true) -> Void
+    tr = @queue.next_track(manual)
+    if tr != nil
+      cb_q = @on_queue_changed
+      if cb_q != nil
+        cb_q(@queue.tracks(), @queue.current_index())
+      end
+      self.play_current_async()
+    else
+      @player.stop()
+      self.sync_mpris(PlaybackState.stopped, nil)
+    end
+  end
+
+  def previous_track() -> Void
+    tr = @queue.previous_track()
+    if tr == nil
+      return
+    end
+    cb_q = @on_queue_changed
+    if cb_q != nil
+      cb_q(@queue.tracks(), @queue.current_index())
+    end
+    self.play_current_async()
+  end
+
+  def toggle_pause() -> Void
+    if @player.state() == PlaybackState.stopped and @queue.has_current_track()
+      self.play_current_async()
+    else
+      @player.toggle_pause()
+    end
+  end
+
+  def pause() -> Void
+    @player.pause()
+  end
+
+  def resume() -> Void
+    @player.resume()
+  end
+
+  def stop() -> Void
+    @player.stop()
+    self.sync_mpris(PlaybackState.stopped, @queue.current_track())
+  end
+
+  def seek(seconds_pos: F64) -> Void
+    @player.seek(seconds_pos)
+  end
+
+  def seek_relative(offset_seconds: F64) -> Void
+    target = @player.position() + offset_seconds
+    if target < 0.0
+      target = 0.0
+    end
+    @player.seek(target)
+  end
+
+  def set_volume(percent: F64) -> Void
+    @player.set_volume(percent)
+    self.sync_mpris(@player.state(), @queue.current_track())
+  end
+
+  def clear_queue() -> Void
+    @queue.clear()
+    @player.stop()
+    cb_q = @on_queue_changed
+    if cb_q != nil
+      cb_q(@queue.tracks(), @queue.current_index())
+    end
+    self.sync_mpris(PlaybackState.stopped, nil)
+  end
+
+  def cycle_repeat_mode() -> RepeatMode
+    mode = @queue.cycle_repeat_mode()
+    cb = @on_repeat_changed
+    if cb != nil
+      cb(mode)
+    end
+    mode
+  end
+
+  def shuffle_enabled() -> Bool
+    @queue.shuffle()
+  end
+
+  def toggle_shuffle() -> Bool
+    enabled = @queue.toggle_shuffle()
+    cb_q = @on_queue_changed
+    if cb_q != nil
+      cb_q(@queue.tracks(), @queue.current_index())
+    end
+    cb_s = @on_shuffle_changed
+    if cb_s != nil
+      cb_s(enabled)
+    end
+    enabled
+  end
+
+  def play_current_async() -> Void
+    tr_opt = @queue.current_track()
+    if tr_opt == nil
+      return
+    end
+    track: Track = tr_opt
+    effective = track
+    replaced_from_cache = false
+
+    @gen_mtx.lock()
+    @play_generation += 1
+    gen = @play_generation
+    cached_opt = @fallback_cache.get(track.id)
+    if cached_opt != nil
+      effective = cached_opt
+      replaced_from_cache = true
+    end
+    @active_track = effective
+    @pending_original = effective
+    @pending_fallbacks = Array[Track].new()
+    @has_started_audio = false
+    @fallback_attempted = replaced_from_cache
+    @gen_mtx.unlock()
+
+    if replaced_from_cache
+      _ = @queue.replace_track_by_id(track.id, effective)
+      cb_q = @on_queue_changed
+      if cb_q != nil
+        cb_q(@queue.tracks(), @queue.current_index())
+      end
+    end
+
+    cb_l = @on_loading
+    if cb_l != nil
+      cb_l(effective)
+    end
+
+    self_ref = self
+    allow_fb = !replaced_from_cache
+    _ = thread.spawn(fn() do
+      self_ref.load_track_for_generation(gen, effective, allow_fb)
+    end)
+  end
+
+  def load_track_for_generation(gen: U64, track: Track, allow_fallback: Bool) -> Void
+    rr = @resolver.resolve(track)
+    match rr
+    when .ok(stream_url)
+      if !self.is_current_play(gen)
+        return
+      end
+      @player.load_url(stream_url)
+      if !self.is_current_play(gen)
+        return
+      end
+      cb_s = @on_track_started
+      if cb_s != nil
+        cb_s(track)
+      end
+      self.sync_mpris(PlaybackState.playing, track)
+    when .err(e)
+      if !self.is_current_play(gen)
+        return
+      end
+      if allow_fallback and self.try_play_fallback_sync(gen, track)
+        return
+      end
+      if self.is_current_play(gen)
+        cb_e = @on_error
+        if cb_e != nil
+          cb_e("Playback failed: #{e}")
+        end
+      end
+    end
+  end
+
+  def find_fallback_candidates(orig: Track) -> Array[Track]
+    query = build_fallback_query(orig)
+    if query.len == 0
+      return Array[Track].new()
+    end
+    results = Array[Track].new()
+    r1 = @client.search(query, true)
+    match r1
+    when .ok(t1)
+      results = t1
+    when .err(_)
+      results = Array[Track].new()
+    end
+    ranked = rank_fallback_candidates(orig, results)
+    if ranked.len == 0
+      r2 = @client.search(query, false)
+      match r2
+      when .ok(t2)
+        results = t2
+      when .err(_)
+        results = Array[Track].new()
+      end
+      ranked = rank_fallback_candidates(orig, results)
+    end
+    if ranked.len > 3
+      trimmed = Array[Track].new()
+      trimmed.push(ranked[0])
+      trimmed.push(ranked[1])
+      trimmed.push(ranked[2])
+      return trimmed
+    end
+    ranked
+  end
+
+  def try_play_fallback_sync(gen: U64, orig_track: Track) -> Bool
+    candidates = self.find_fallback_candidates(orig_track)
+    if candidates.len == 0 or !self.is_current_play(gen)
+      return false
+    end
+
+    i: Usize = 0
+    while i < candidates.len
+      if !self.is_current_play(gen)
+        return false
+      end
+      cand = candidates[i]
+      rr = @resolver.resolve(cand)
+      match rr
+      when .err(_)
+        i += 1
+        next
+      when .ok(stream_url)
+        if !self.is_current_play(gen)
+          return false
+        end
+        @gen_mtx.lock()
+        if gen != @play_generation
+          @gen_mtx.unlock()
+          return false
+        end
+        rem = Array[Track].new()
+        j = i + 1
+        while j < candidates.len
+          rem.push(candidates[j])
+          j += 1
+        end
+        @pending_fallbacks = rem
+        @active_track = cand
+        @fallback_cache.set(orig_track.id, cand)
+        @gen_mtx.unlock()
+
+        if @queue.replace_track_by_id(orig_track.id, cand)
+          cb_q = @on_queue_changed
+          if cb_q != nil
+            cb_q(@queue.tracks(), @queue.current_index())
+          end
+        end
+
+        @player.load_url(stream_url)
+        if !self.is_current_play(gen)
+          return false
+        end
+        cb_s = @on_track_started
+        if cb_s != nil
+          cb_s(cand)
+        end
+        self.sync_mpris(PlaybackState.playing, cand)
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+
+  def apply_fallback_candidate(gen: U64, orig_track: Track, cand: Track) -> Void
+    if !self.is_current_play(gen)
+      return
+    end
+    rr = @resolver.resolve(cand)
+    match rr
+    when .err(e)
+      if self.is_current_play(gen)
+        cb_e = @on_error
+        if cb_e != nil
+          cb_e("Playback failed: #{e}")
+        end
+      end
+    when .ok(stream_url)
+      if !self.is_current_play(gen)
+        return
+      end
+      replace_id = orig_track.id
+      @gen_mtx.lock()
+      if gen != @play_generation
+        @gen_mtx.unlock()
+        return
+      end
+      at_opt = @active_track
+      if at_opt != nil
+        replace_id = at_opt.id
+      end
+      @active_track = cand
+      @fallback_cache.set(orig_track.id, cand)
+      @gen_mtx.unlock()
+
+      if @queue.replace_track_by_id(replace_id, cand)
+        cb_q = @on_queue_changed
+        if cb_q != nil
+          cb_q(@queue.tracks(), @queue.current_index())
+        end
+      end
+      @player.load_url(stream_url)
+      if !self.is_current_play(gen)
+        return
+      end
+      cb_s = @on_track_started
+      if cb_s != nil
+        cb_s(cand)
+      end
+      self.sync_mpris(PlaybackState.playing, cand)
+    end
+  end
+
+  def try_recover_playback_error() -> Bool
+    @gen_mtx.lock()
+    if @play_generation == 0 or @has_started_audio
+      @gen_mtx.unlock()
+      return false
+    end
+    gen = @play_generation
+    orig_opt = @active_track
+    need_search = false
+    use_queued = false
+    next_cand: Track? = nil
+    orig_for_cand = @pending_original
+
+    if !@fallback_attempted and orig_opt != nil and orig_opt.id.len > 0 and orig_opt.title.len > 0
+      @fallback_attempted = true
+      @pending_original = orig_opt
+      need_search = true
+    elsif @pending_fallbacks.len > 0
+      next_cand = @pending_fallbacks[0]
+      rem = Array[Track].new()
+      k: Usize = 1
+      while k < @pending_fallbacks.len
+        rem.push(@pending_fallbacks[k])
+        k += 1
+      end
+      @pending_fallbacks = rem
+      use_queued = true
+    else
+      @gen_mtx.unlock()
+      return false
+    end
+    @gen_mtx.unlock()
+
+    self_ref = self
+    if need_search and orig_opt != nil
+      orig_tr: Track = orig_opt
+      cb_l = @on_loading
+      if cb_l != nil
+        cb_l(orig_tr)
+      end
+      _ = thread.spawn(fn() do
+        if !self_ref.try_play_fallback_sync(gen, orig_tr) and self_ref.is_current_play(gen)
+          cb_e = self_ref.on_error
+          if cb_e != nil
+            cb_e("Playback failed: #{orig_tr.title} is unavailable")
+          end
+        end
+      end)
+      return true
+    end
+
+    if use_queued and next_cand != nil and orig_for_cand != nil
+      nc: Track = next_cand
+      oc: Track = orig_for_cand
+      cb_l = @on_loading
+      if cb_l != nil
+        cb_l(nc)
+      end
+      _ = thread.spawn(fn() do
+        self_ref.apply_fallback_candidate(gen, oc, nc)
+      end)
+      return true
+    end
+    false
+  end
+end

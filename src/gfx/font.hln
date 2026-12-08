@@ -1,0 +1,657 @@
+# Low-level @[nogc] TrueType font rasterizer and glyph alpha cache using
+# dynamic dlopen("libfreetype.so.6") with automatic fallback to font8x8
+# and UTF-8 decoding for common typography and music metadata symbols.
+
+import "color"
+import "font8x8"
+
+extern "C" def ft_dlopen(filename: Ptr[U8]?, flags: I32) -> Ptr[U8]? = "dlopen"
+extern "C" def ft_dlsym(handle: Ptr[U8], symbol: Ptr[U8]) -> Ptr[U8]? = "dlsym"
+extern "C" def ft_dlclose(handle: Ptr[U8]) -> I32 = "dlclose"
+extern "C" def ft_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def ft_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def ft_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+extern "C" def ft_access(path: Ptr[U8], mode: I32) -> I32 = "access"
+
+const ft_rtld_lazy: I32 = 1
+const ft_load_render_light: I32 = 0x10004
+const ft_ascii_count: Usize = 96
+const ft_size_buckets: Usize = 8
+const ft_total_slots: Usize = 768
+const ft_alpha_pool_cap: Usize = 524288
+
+const ft_off_face_glyph: Usize = 152
+const ft_off_face_size: Usize = 160
+const ft_off_slot_advance: Usize = 128
+const ft_off_slot_bitmap: Usize = 152
+const ft_off_slot_left: Usize = 192
+const ft_off_slot_top: Usize = 196
+const ft_off_size_ascender: Usize = 48
+
+struct CachedGlyph
+  loaded: Bool
+  width: I32
+  rows: I32
+  left: I32
+  top: I32
+  advance: I32
+  pool_off: Usize
+end
+
+struct FontEngine
+  ready: Bool
+  has_truetype: Bool
+  dl_handle: Ptr[U8]?
+  ft_lib: Ptr[U8]?
+  face_regular: Ptr[U8]?
+  face_bold: Ptr[U8]?
+  fn_init: Ptr[U8]?
+  fn_done: Ptr[U8]?
+  fn_new_face: Ptr[U8]?
+  fn_done_face: Ptr[U8]?
+  fn_set_pixel_sizes: Ptr[U8]?
+  fn_load_char: Ptr[U8]?
+  alpha_pool: Ptr[U8]?
+  alpha_used: Usize
+  glyphs: Ptr[CachedGlyph]?
+  ascenders: StaticArray[I32, 8]
+  font_label: StaticArray[U8, 64]
+  font_label_len: Usize
+end
+
+@[nogc]
+def ft_read_ptr(base: Ptr[U8], off: Usize) -> Ptr[U8]?
+  p = bitcast[Ptr[Ptr[U8]?]](&base[off])
+  p.*
+end
+
+@[nogc]
+def ft_read_i32(base: Ptr[U8], off: Usize) -> I32
+  p = bitcast[Ptr[I32]](&base[off])
+  p.*
+end
+
+@[nogc]
+def ft_read_u32(base: Ptr[U8], off: Usize) -> U32
+  p = bitcast[Ptr[U32]](&base[off])
+  p.*
+end
+
+@[nogc]
+def ft_read_i64(base: Ptr[U8], off: Usize) -> I64
+  p = bitcast[Ptr[I64]](&base[off])
+  p.*
+end
+
+@[nogc]
+def ft_copy_label(fe: Ptr[FontEngine], src: Ptr[U8]) -> Void
+  i: Usize = 0
+  while i < 63 and src[i] != 0
+    fe.font_label[i] = src[i]
+    i += 1
+  end
+  fe.font_label[i] = 0
+  fe.font_label_len = i
+end
+
+@[nogc]
+def ft_bucket_px(bucket: Usize) -> I32
+  idx = bucket & 3
+  match idx
+  when 0
+    12
+  when 1
+    14
+  when 2
+    17
+  else
+    24
+  end
+end
+
+@[nogc]
+def ft_choose_bucket(px_size: I32, bold: Bool) -> Usize
+  base: Usize = 1
+  if px_size <= 13
+    base = 0
+  elsif px_size <= 15
+    base = 1
+  elsif px_size <= 20
+    base = 2
+  else
+    base = 3
+  end
+  if bold
+    return base + 4
+  end
+  base
+end
+
+@[nogc]
+def ft_try_open_face(fe: Ptr[FontEngine], path: Ptr[U8], out_face: Ptr[Ptr[U8]?]) -> Bool
+  if ft_access(path, 4) != 0
+    return false
+  end
+  lib_opt = fe.ft_lib
+  fn_opt = fe.fn_new_face
+  if lib_opt == nil or fn_opt == nil
+    return false
+  end
+  lib_p: Ptr[U8] = lib_opt
+  cb = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], I64, Ptr[Ptr[U8]?]) -> I32](fn_opt)
+  rc = cb(lib_p, path, 0, out_face)
+  rc == 0 and out_face.* != nil
+end
+
+@[nogc]
+def font_engine_empty() -> FontEngine
+  FontEngine.zero()
+end
+
+@[nogc]
+def font_engine_close(fe: Ptr[FontEngine]) -> Void
+  df_opt = fe.fn_done_face
+  if df_opt != nil
+    done_face = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](df_opt)
+    fb_opt = fe.face_bold
+    if fb_opt != nil
+      fb: Ptr[U8] = fb_opt
+      _ = done_face(fb)
+      fe.face_bold = nil
+    end
+    fr_opt = fe.face_regular
+    if fr_opt != nil
+      fr: Ptr[U8] = fr_opt
+      _ = done_face(fr)
+      fe.face_regular = nil
+    end
+  end
+  dn_opt = fe.fn_done
+  lib_opt = fe.ft_lib
+  if dn_opt != nil and lib_opt != nil
+    done_lib = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](dn_opt)
+    lp: Ptr[U8] = lib_opt
+    _ = done_lib(lp)
+    fe.ft_lib = nil
+  end
+  dl_opt = fe.dl_handle
+  if dl_opt != nil
+    dl: Ptr[U8] = dl_opt
+    _ = ft_dlclose(dl)
+    fe.dl_handle = nil
+  end
+  ap_opt = fe.alpha_pool
+  if ap_opt != nil
+    ft_free(ap_opt)
+    fe.alpha_pool = nil
+  end
+  gp_opt = fe.glyphs
+  if gp_opt != nil
+    ft_free(bitcast[Ptr[U8]?](gp_opt))
+    fe.glyphs = nil
+  end
+  fe.has_truetype = false
+  fe.ready = false
+end
+
+@[nogc]
+def font_engine_init(fe: Ptr[FontEngine]) -> Bool
+  fe.* = FontEngine.zero()
+  ft_copy_label(fe, "Built-in 8x8 Bitmap")
+  fe.ready = true
+
+  dl_opt = ft_dlopen("libfreetype.so.6", ft_rtld_lazy)
+  if dl_opt == nil
+    return false
+  end
+  dl: Ptr[U8] = dl_opt
+  fe.dl_handle = dl
+
+  f_init = ft_dlsym(dl, "FT_Init_FreeType")
+  f_done = ft_dlsym(dl, "FT_Done_FreeType")
+  f_new = ft_dlsym(dl, "FT_New_Face")
+  f_done_face = ft_dlsym(dl, "FT_Done_Face")
+  f_sizes = ft_dlsym(dl, "FT_Set_Pixel_Sizes")
+  f_load = ft_dlsym(dl, "FT_Load_Char")
+  if f_init == nil or f_done == nil or f_new == nil or f_done_face == nil or f_sizes == nil or f_load == nil
+    _ = ft_dlclose(dl)
+    fe.dl_handle = nil
+    return false
+  end
+  fe.fn_init = f_init
+  fe.fn_done = f_done
+  fe.fn_new_face = f_new
+  fe.fn_done_face = f_done_face
+  fe.fn_set_pixel_sizes = f_sizes
+  fe.fn_load_char = f_load
+
+  init_cb = bitcast[@[nogc] Fn(Ptr[Ptr[U8]?]) -> I32](f_init)
+  lib_ptr: Ptr[U8]? = nil
+  if init_cb(&lib_ptr) != 0 or lib_ptr == nil
+    _ = ft_dlclose(dl)
+    fe.dl_handle = nil
+    return false
+  end
+  fe.ft_lib = lib_ptr
+
+  reg: Ptr[U8]? = nil
+  if ft_try_open_face(fe, "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf", &reg)
+    ft_copy_label(fe, "Adwaita Sans")
+  elsif ft_try_open_face(fe, "/usr/share/fonts/noto/NotoSans-Regular.ttf", &reg)
+    ft_copy_label(fe, "Noto Sans")
+  elsif ft_try_open_face(fe, "/usr/share/fonts/liberation/LiberationSans-Regular.ttf", &reg)
+    ft_copy_label(fe, "Liberation Sans")
+  elsif ft_try_open_face(fe, "/usr/share/fonts/TTF/DejaVuSans.ttf", &reg)
+    ft_copy_label(fe, "DejaVu Sans")
+  elsif ft_try_open_face(fe, "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", &reg)
+    ft_copy_label(fe, "DejaVu Sans")
+  elsif ft_try_open_face(fe, "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", &reg)
+    ft_copy_label(fe, "Liberation Sans")
+  elsif ft_try_open_face(fe, "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", &reg)
+    ft_copy_label(fe, "Noto Sans")
+  end
+
+  if reg == nil
+    font_engine_close(fe)
+    ft_copy_label(fe, "Built-in 8x8 Bitmap")
+    fe.ready = true
+    return false
+  end
+  fe.face_regular = reg
+
+  bold: Ptr[U8]? = nil
+  if !ft_try_open_face(fe, "/usr/share/fonts/Adwaita/AdwaitaSans-Bold.ttf", &bold)
+    if !ft_try_open_face(fe, "/usr/share/fonts/noto/NotoSans-Bold.ttf", &bold)
+      if !ft_try_open_face(fe, "/usr/share/fonts/liberation/LiberationSans-Bold.ttf", &bold)
+        if !ft_try_open_face(fe, "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", &bold)
+          _ = ft_try_open_face(fe, "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", &bold)
+        end
+      end
+    end
+  end
+  fe.face_bold = bold
+
+  pool_opt = ft_calloc(ft_alpha_pool_cap, 1)
+  g_opt = ft_calloc(ft_total_slots, 40)
+  if pool_opt == nil or g_opt == nil
+    if pool_opt != nil
+      ft_free(pool_opt)
+    end
+    if g_opt != nil
+      ft_free(g_opt)
+    end
+    font_engine_close(fe)
+    ft_copy_label(fe, "Built-in 8x8 Bitmap")
+    fe.ready = true
+    return false
+  end
+  fe.alpha_pool = pool_opt
+  fe.alpha_used = 0
+  fe.glyphs = bitcast[Ptr[CachedGlyph]](g_opt)
+  fe.has_truetype = true
+
+  set_sz = bitcast[@[nogc] Fn(Ptr[U8], U32, U32) -> I32](f_sizes)
+  bi: Usize = 0
+  while bi < ft_size_buckets
+    px = ft_bucket_px(bi)
+    face_opt = fe.face_regular
+    if bi >= 4 and fe.face_bold != nil
+      face_opt = fe.face_bold
+    end
+    if face_opt != nil
+      fp: Ptr[U8] = face_opt
+      _ = set_sz(fp, 0, px.to_u32)
+      sz_opt = ft_read_ptr(fp, ft_off_face_size)
+      if sz_opt != nil
+        szp: Ptr[U8] = sz_opt
+        asc = (ft_read_i64(szp, ft_off_size_ascender) >> 6).to_i32
+        if asc <= 0
+          asc = (px * 4) / 5
+        end
+        fe.ascenders[bi] = asc
+      else
+        fe.ascenders[bi] = (px * 4) / 5
+      end
+    end
+    bi += 1
+  end
+
+  true
+end
+
+struct Utf8Step
+  cp: U32
+  bytes: Usize
+end
+
+@[nogc]
+def utf8_decode_at(ptr: Ptr[U8], len: Usize, idx: Usize) -> Utf8Step
+  if idx >= len
+    return Utf8Step.new(0, 1)
+  end
+  b0 = ptr[idx].to_u32
+  if b0 < 0x80
+    return Utf8Step.new(b0, 1)
+  end
+  if (b0 & 0xE0) == 0xC0 and idx + 1 < len
+    b1 = ptr[idx + 1].to_u32
+    if (b1 & 0xC0) == 0x80
+      cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+      return Utf8Step.new(cp, 2)
+    end
+  elsif (b0 & 0xF0) == 0xE0 and idx + 2 < len
+    b1 = ptr[idx + 1].to_u32
+    b2 = ptr[idx + 2].to_u32
+    if (b1 & 0xC0) == 0x80 and (b2 & 0xC0) == 0x80
+      cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+      return Utf8Step.new(cp, 3)
+    end
+  elsif (b0 & 0xF8) == 0xF0 and idx + 3 < len
+    b1 = ptr[idx + 1].to_u32
+    b2 = ptr[idx + 2].to_u32
+    b3 = ptr[idx + 3].to_u32
+    if (b1 & 0xC0) == 0x80 and (b2 & 0xC0) == 0x80 and (b3 & 0xC0) == 0x80
+      cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+      return Utf8Step.new(cp, 4)
+    end
+  end
+  Utf8Step.new(63, 1)
+end
+
+@[nogc]
+def ft_map_cp_slot(cp: U32) -> Usize?
+  if cp >= 32 and cp <= 126
+    return (cp - 32).to_usize
+  end
+  if cp == 0x2022 or cp == 0x00B7
+    return 95
+  end
+  if cp == 0x2013 or cp == 0x2014 or cp == 0x2212
+    return (45 - 32).to_usize
+  end
+  if cp == 0x2018 or cp == 0x2019
+    return (39 - 32).to_usize
+  end
+  if cp == 0x201C or cp == 0x201D
+    return (34 - 32).to_usize
+  end
+  if cp == 0x00A0
+    return 0
+  end
+  if cp > 126
+    return (46 - 32).to_usize
+  end
+  nil
+end
+
+@[nogc]
+def ft_ensure_glyph_slot(fe: Ptr[FontEngine], bucket: Usize, slot_idx: Usize, cp: U32) -> Ptr[CachedGlyph]?
+  if !fe.has_truetype or slot_idx >= ft_ascii_count
+    return nil
+  end
+  gp_opt = fe.glyphs
+  ap_opt = fe.alpha_pool
+  if gp_opt == nil or ap_opt == nil
+    return nil
+  end
+  gp: Ptr[CachedGlyph] = gp_opt
+  ap: Ptr[U8] = ap_opt
+  idx = bucket * ft_ascii_count + slot_idx
+  slot_ptr = &gp[idx]
+  if slot_ptr.loaded
+    return slot_ptr
+  end
+
+  face_opt = fe.face_regular
+  if bucket >= 4 and fe.face_bold != nil
+    face_opt = fe.face_bold
+  end
+  f_sizes_opt = fe.fn_set_pixel_sizes
+  f_load_opt = fe.fn_load_char
+  if face_opt == nil or f_sizes_opt == nil or f_load_opt == nil
+    return nil
+  end
+  fp: Ptr[U8] = face_opt
+  set_sz = bitcast[@[nogc] Fn(Ptr[U8], U32, U32) -> I32](f_sizes_opt)
+  load_ch = bitcast[@[nogc] Fn(Ptr[U8], U64, I32) -> I32](f_load_opt)
+
+  px = ft_bucket_px(bucket)
+  _ = set_sz(fp, 0, px.to_u32)
+  load_cp = cp
+  if slot_idx < 95
+    load_cp = 32 + slot_idx.to_u32
+  elsif slot_idx == 95
+    load_cp = 0x2022
+  end
+  if load_ch(fp, load_cp.to_u64, ft_load_render_light) != 0
+    if load_cp != 42 and load_ch(fp, 42, ft_load_render_light) != 0
+      return nil
+    end
+  end
+
+  gslot_opt = ft_read_ptr(fp, ft_off_face_glyph)
+  if gslot_opt == nil
+    return nil
+  end
+  gslot: Ptr[U8] = gslot_opt
+
+  adv = (ft_read_i64(gslot, ft_off_slot_advance) >> 6).to_i32
+  rows = ft_read_u32(gslot, ft_off_slot_bitmap).to_i32
+  width = ft_read_u32(gslot, ft_off_slot_bitmap + 4).to_i32
+  pitch = ft_read_i32(gslot, ft_off_slot_bitmap + 8)
+  buf_opt = ft_read_ptr(gslot, ft_off_slot_bitmap + 16)
+  left = ft_read_i32(gslot, ft_off_slot_left)
+  top = ft_read_i32(gslot, ft_off_slot_top)
+
+  need = (width * rows).to_usize
+  off = fe.alpha_used
+  if width > 0 and rows > 0 and buf_opt != nil and (off + need) <= ft_alpha_pool_cap
+    src_buf: Ptr[U8] = buf_opt
+    r: I32 = 0
+    while r < rows
+      src_row_off = (r * pitch).to_usize
+      if pitch < 0
+        src_row_off = ((rows - 1 - r) * (0 - pitch)).to_usize
+      end
+      dst_row_off = off + (r * width).to_usize
+      _ = ft_memcpy(&ap[dst_row_off], &src_buf[src_row_off], width.to_usize)
+      r += 1
+    end
+    fe.alpha_used = off + need
+  else
+    width = 0
+    rows = 0
+  end
+
+  slot_ptr.* = CachedGlyph.new(true, width, rows, left, top, adv, off)
+  slot_ptr
+end
+
+@[nogc]
+def font_measure_raw(fe: Ptr[FontEngine]?, ptr: Ptr[U8], len: Usize, px_size: I32, bold: Bool) -> I32
+  if fe != nil
+    fep: Ptr[FontEngine] = fe
+    if fep.has_truetype
+      bucket = ft_choose_bucket(px_size, bold)
+      total: I32 = 0
+      i: Usize = 0
+      while i < len
+        step = utf8_decode_at(ptr, len, i)
+        sopt = ft_map_cp_slot(step.cp)
+        if sopt != nil
+          g_opt = ft_ensure_glyph_slot(fep, bucket, sopt, step.cp)
+          if g_opt != nil
+            gp: Ptr[CachedGlyph] = g_opt
+            total = total + gp.advance
+          end
+        end
+        i += step.bytes
+      end
+      return total
+    end
+  end
+  scale = px_size / 8
+  if scale < 1
+    scale = 1
+  end
+  cnt: I32 = 0
+  i: Usize = 0
+  while i < len
+    step = utf8_decode_at(ptr, len, i)
+    cnt += 1
+    i += step.bytes
+  end
+  cnt * font_char_advance(scale)
+end
+
+@[nogc]
+def font_line_height_px(fe: Ptr[FontEngine]?, px_size: I32, bold: Bool) -> I32
+  if fe != nil
+    fep: Ptr[FontEngine] = fe
+    if fep.has_truetype
+      bucket = ft_choose_bucket(px_size, bold)
+      bpx = ft_bucket_px(bucket)
+      return (bpx * 5) / 4
+    end
+  end
+  scale = px_size / 8
+  if scale < 1
+    scale = 1
+  end
+  font_line_height(scale)
+end
+
+@[nogc]
+def font_draw_raw(
+  fe: Ptr[FontEngine]?,
+  pixels: Ptr[U32],
+  stride: I32,
+  clip_x: I32,
+  clip_y: I32,
+  clip_w: I32,
+  clip_h: I32,
+  x: I32,
+  y: I32,
+  ptr: Ptr[U8],
+  len: Usize,
+  px_size: I32,
+  bold: Bool,
+  col: Color
+) -> Void
+  if col.a == 0 or clip_w <= 0 or clip_h <= 0
+    return
+  end
+  cx_max = clip_x + clip_w
+  cy_max = clip_y + clip_h
+
+  if fe != nil
+    fep: Ptr[FontEngine] = fe
+    ap_opt = fep.alpha_pool
+    if fep.has_truetype and ap_opt != nil
+      ap: Ptr[U8] = ap_opt
+      bucket = ft_choose_bucket(px_size, bold)
+      baseline = y + fep.ascenders[bucket]
+      pen_x = x
+      i: Usize = 0
+      while i < len
+        step = utf8_decode_at(ptr, len, i)
+        sopt = ft_map_cp_slot(step.cp)
+        if sopt != nil
+          g_opt = ft_ensure_glyph_slot(fep, bucket, sopt, step.cp)
+          if g_opt != nil
+            g: Ptr[CachedGlyph] = g_opt
+            gx0 = pen_x + g.left
+            gy0 = baseline - g.top
+            if g.width > 0 and g.rows > 0
+              ry: I32 = 0
+              while ry < g.rows
+                dy = gy0 + ry
+                if dy >= clip_y and dy < cy_max
+                  row_off = dy * stride
+                  src_row = g.pool_off + (ry * g.width).to_usize
+                  rx: I32 = 0
+                  while rx < g.width
+                    dx = gx0 + rx
+                    if dx >= clip_x and dx < cx_max
+                      cov = ap[src_row + rx.to_usize]
+                      if cov != 0
+                        a_eff = ((cov.to_u32 * col.a.to_u32 + 127) / 255).to_u8
+                        pidx = (row_off + dx).to_usize
+                        pixels[pidx] = blend_argb_over(pixels[pidx], col, a_eff)
+                      end
+                    end
+                    rx += 1
+                  end
+                end
+                ry += 1
+              end
+            end
+            pen_x = pen_x + g.advance
+          end
+        end
+        i += step.bytes
+      end
+      return
+    end
+  end
+
+  scale = px_size / 8
+  if scale < 1
+    scale = 1
+  end
+  adv = font_char_advance(scale)
+  pen_x = x
+  i: Usize = 0
+  while i < len
+    step = utf8_decode_at(ptr, len, i)
+    ch: U8 = 46
+    if step.cp >= 32 and step.cp <= 126
+      ch = step.cp.to_u8
+    elsif step.cp == 0x2022 or step.cp == 0x00B7
+      ch = 42
+    elsif step.cp == 0x2013 or step.cp == 0x2014
+      ch = 45
+    end
+    if ch != 32
+      gy: I32 = 0
+      while gy < 8
+        gx: I32 = 0
+        while gx < 8
+          if glyph_pixel(ch, gx, gy)
+            sy: I32 = 0
+            while sy < scale
+              dy = y + gy * scale + sy
+              if dy >= clip_y and dy < cy_max
+                row_off = dy * stride
+                sx: I32 = 0
+                while sx < scale
+                  dx = pen_x + gx * scale + sx
+                  if dx >= clip_x and dx < cx_max
+                    pidx = (row_off + dx).to_usize
+                    pixels[pidx] = blend_argb_over(pixels[pidx], col, col.a)
+                  end
+                  sx += 1
+                end
+              end
+              sy += 1
+            end
+          end
+          gx += 1
+        end
+        gy += 1
+      end
+    end
+    pen_x = pen_x + adv
+    i += step.bytes
+  end
+end
+
+def font_engine_label(fe: Ptr[FontEngine]) -> String
+  buf = Array[U8].new()
+  i: Usize = 0
+  while i < fe.font_label_len
+    buf.push(fe.font_label[i])
+    i += 1
+  end
+  buf.as_slice.to_string
+end

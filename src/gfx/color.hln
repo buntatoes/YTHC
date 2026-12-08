@@ -1,0 +1,139 @@
+# Low-level @[nogc] color math (ARGB8888) and UI theme palette.
+
+struct Color
+  r: U8
+  g: U8
+  b: U8
+  a: U8
+end
+
+@[nogc]
+def rgba(r: U8, g: U8, b: U8, a: U8) -> Color
+  Color.new(r, g, b, a)
+end
+
+@[nogc]
+def rgb(r: U8, g: U8, b: U8) -> Color
+  Color.new(r, g, b, 255)
+end
+
+@[nogc]
+def color_from_hex(hex_rgb: U32) -> Color
+  r = ((hex_rgb >> 16) & 0xFF).to_u8
+  g = ((hex_rgb >> 8) & 0xFF).to_u8
+  b = (hex_rgb & 0xFF).to_u8
+  Color.new(r, g, b, 255)
+end
+
+@[nogc]
+def color_with_alpha(c: Color, a: U8) -> Color
+  Color.new(c.r, c.g, c.b, a)
+end
+
+@[nogc]
+def color_to_argb(c: Color) -> U32
+  (c.a.to_u32 << 24) | (c.r.to_u32 << 16) | (c.g.to_u32 << 8) | c.b.to_u32
+end
+
+@[nogc]
+def argb_to_color(px: U32) -> Color
+  a = ((px >> 24) & 0xFF).to_u8
+  r = ((px >> 16) & 0xFF).to_u8
+  g = ((px >> 8) & 0xFF).to_u8
+  b = (px & 0xFF).to_u8
+  Color.new(r, g, b, a)
+end
+
+@[nogc]
+def color_lerp(a: Color, b: Color, t: F32) -> Color
+  clamped = t
+  if clamped < 0.0.to_f32
+    clamped = 0.0.to_f32
+  elsif clamped > 1.0.to_f32
+    clamped = 1.0.to_f32
+  end
+  inv = 1.0.to_f32 - clamped
+  rr = (a.r.to_f32 * inv + b.r.to_f32 * clamped + 0.5.to_f32).to_u8
+  gg = (a.g.to_f32 * inv + b.g.to_f32 * clamped + 0.5.to_f32).to_u8
+  bb = (a.b.to_f32 * inv + b.b.to_f32 * clamped + 0.5.to_f32).to_u8
+  aa = (a.a.to_f32 * inv + b.a.to_f32 * clamped + 0.5.to_f32).to_u8
+  Color.new(rr, gg, bb, aa)
+end
+
+@[nogc]
+def blend_argb_over(dst: U32, src: Color, alpha_override: U8) -> U32
+  sa = alpha_override.to_u32
+  if sa == 0
+    return dst
+  end
+  if sa == 255
+    return (0xFF.to_u32 << 24) | (src.r.to_u32 << 16) | (src.g.to_u32 << 8) | src.b.to_u32
+  end
+  inv = 255 - sa
+  dr = (dst >> 16) & 0xFF
+  dg = (dst >> 8) & 0xFF
+  db = dst & 0xFF
+  rr = (src.r.to_u32 * sa + dr * inv + 127) / 255
+  gg = (src.g.to_u32 * sa + dg * inv + 127) / 255
+  bb = (src.b.to_u32 * sa + db * inv + 127) / 255
+  (0xFF.to_u32 << 24) | (rr << 16) | (gg << 8) | bb
+end
+
+struct Theme
+  bg: Color
+  bg_bottom: Color
+  panel_bg: Color
+  panel_header_bg: Color
+  panel_border: Color
+  panel_highlight: Color
+  text: Color
+  text_muted: Color
+  accent: Color
+  accent_end: Color
+  accent_hover: Color
+  accent_active: Color
+  accent_text: Color
+  surface: Color
+  surface_hover: Color
+  surface_active: Color
+  input_bg: Color
+  input_focus_border: Color
+  viz_bg: Color
+  success: Color
+  warning: Color
+  danger: Color
+  shadow: Color
+  corner_radius: I32
+  is_dark: Bool
+end
+
+@[nogc]
+def theme_dark() -> Theme
+  Theme.new(
+    color_from_hex(0x121216),
+    color_from_hex(0x0C0C10),
+    color_from_hex(0x17171D),
+    color_from_hex(0x1C1C24),
+    color_from_hex(0x2A2A34),
+    rgba(255, 255, 255, 18),
+    color_from_hex(0xF3F4F6),
+    color_from_hex(0xA1A1AA),
+    color_from_hex(0xF43F5E),
+    color_from_hex(0x38BDF8),
+    color_from_hex(0xFB7185),
+    color_from_hex(0xE11D48),
+    color_from_hex(0xFFFFFF),
+    color_from_hex(0x1E1E26),
+    color_from_hex(0x272732),
+    color_from_hex(0x15151C),
+    color_from_hex(0x0E0E13),
+    color_from_hex(0xF43F5E),
+    color_from_hex(0x0C0C10),
+    color_from_hex(0x34D399),
+    color_from_hex(0xFBBF24),
+    color_from_hex(0xF87171),
+    rgba(0, 0, 0, 125),
+    10,
+    true
+  )
+end

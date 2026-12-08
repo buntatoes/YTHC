@@ -1,0 +1,154 @@
+# Desktop theme watcher bridge (Omarchy file monitor, XDG Portal D-Bus settings, Hyprland socket2).
+
+import "gfx/color"
+import "ythc/platform"
+
+@[repr(C)]
+struct DesktopWatchBox
+  theme_dirty: Bool
+  portal_dirty: Bool
+  portal_color_scheme: I32
+  portal_has_accent: Bool
+  portal_r: F64
+  portal_g: F64
+  portal_b: F64
+end
+
+extern "C" def dt_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def dt_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def ythc_desktop_watch_new(
+  omarchy_current_dir: Ptr[U8]?,
+  omarchy_theme_dir: Ptr[U8]?,
+  on_theme_changed: @[nogc] Fn(Ptr[Void]?) -> Void,
+  on_portal_changed: @[nogc] Fn(I32, I32, F64, F64, F64, Ptr[Void]?) -> Void,
+  userdata: Ptr[Void]?
+) -> Ptr[Void]? = "ythc_desktop_watch_new"
+extern "C" def ythc_desktop_watch_free(w: Ptr[Void]) -> Void = "ythc_desktop_watch_free"
+extern "C" def ythc_dbus_pump(max_iterations: I32) -> I32 = "ythc_dbus_pump"
+
+@[nogc]
+def dt_on_theme_changed(ud: Ptr[Void]?) -> Void
+  if ud != nil
+    b = bitcast[Ptr[DesktopWatchBox]](ud)
+    b.theme_dirty = true
+  end
+end
+
+@[nogc]
+def dt_on_portal_changed(scheme: I32, has_acc: I32, r: F64, g: F64, b: F64, ud: Ptr[Void]?) -> Void
+  if ud != nil
+    box = bitcast[Ptr[DesktopWatchBox]](ud)
+    box.portal_color_scheme = scheme
+    box.portal_has_accent = (has_acc != 0)
+    box.portal_r = r
+    box.portal_g = g
+    box.portal_b = b
+    box.portal_dirty = true
+  end
+end
+
+class DesktopThemeManager
+  watch_handle: Ptr[Void]?
+  box: Ptr[DesktopWatchBox]?
+  hypr_watcher: HyprlandEventWatcher
+  colors: ThemeColors
+  theme: Theme
+  portal_scheme: I32
+  portal_has_accent: Bool
+  portal_r: F64
+  portal_g: F64
+  portal_b: F64
+
+  def initialize()
+    @watch_handle = nil
+    @box = nil
+    @hypr_watcher = HyprlandEventWatcher.new()
+    @colors = ThemeColors.new()
+    @theme = theme_dark()
+    @portal_scheme = 0
+    @portal_has_accent = false
+    @portal_r = 0.0
+    @portal_g = 0.0
+    @portal_b = 0.0
+  end
+
+  def start() -> Void
+    raw = dt_calloc(1, 64)
+    if raw != nil
+      @box = bitcast[Ptr[DesktopWatchBox]](raw)
+      cur_dir = omarchy_current_dir()
+      th_dir = omarchy_theme_dir()
+      cur_p: Ptr[U8]? = nil
+      th_p: Ptr[U8]? = nil
+      if cur_dir.len > 0
+        cur_p = cur_dir.cstr
+      end
+      if th_dir.len > 0
+        th_p = th_dir.cstr
+      end
+      @watch_handle = ythc_desktop_watch_new(
+        cur_p,
+        th_p,
+        &dt_on_theme_changed,
+        &dt_on_portal_changed,
+        bitcast[Ptr[Void]?](raw)
+      )
+    end
+    @hypr_watcher.start()
+    self.reload_theme()
+  end
+
+  def reload_theme() -> Void
+    @colors = resolve_desktop_theme(
+      @portal_scheme,
+      @portal_has_accent,
+      @portal_r,
+      @portal_g,
+      @portal_b
+    )
+    @theme = to_gfx_theme(@colors)
+  end
+
+  def poll() -> Bool
+    _ = ythc_dbus_pump(32)
+    changed = false
+    b_opt = @box
+    if b_opt != nil
+      b: Ptr[DesktopWatchBox] = b_opt
+      if b.portal_dirty
+        b.portal_dirty = false
+        @portal_scheme = b.portal_color_scheme
+        @portal_has_accent = b.portal_has_accent
+        @portal_r = b.portal_r
+        @portal_g = b.portal_g
+        @portal_b = b.portal_b
+        changed = true
+      end
+      if b.theme_dirty
+        b.theme_dirty = false
+        changed = true
+      end
+    end
+    if @hypr_watcher.take_reload_pending()
+      changed = true
+    end
+    if changed
+      self.reload_theme()
+    end
+    changed
+  end
+
+  def stop() -> Void
+    @hypr_watcher.stop()
+    wh = @watch_handle
+    if wh != nil
+      ythc_desktop_watch_free(wh)
+      @watch_handle = nil
+    end
+    b_opt = @box
+    if b_opt != nil
+      dt_free(bitcast[Ptr[U8]?](b_opt))
+      @box = nil
+    end
+  end
+end

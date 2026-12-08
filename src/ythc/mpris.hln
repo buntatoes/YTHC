@@ -1,0 +1,405 @@
+# Publishes MPRIS2 MediaPlayer2 interfaces on the session D-Bus for Wayland bars and playerctl.
+
+import "ythc/models"
+
+@[repr(C)]
+struct YthcMprisCallbacks
+  on_play_pause: @[nogc] Fn(Ptr[Void]?) -> Void
+  on_play: @[nogc] Fn(Ptr[Void]?) -> Void
+  on_pause: @[nogc] Fn(Ptr[Void]?) -> Void
+  on_next: @[nogc] Fn(Ptr[Void]?) -> Void
+  on_previous: @[nogc] Fn(Ptr[Void]?) -> Void
+  on_stop: @[nogc] Fn(Ptr[Void]?) -> Void
+  on_quit: @[nogc] Fn(Ptr[Void]?) -> Void
+  on_raise: @[nogc] Fn(Ptr[Void]?) -> Void
+  on_set_volume: @[nogc] Fn(F64, Ptr[Void]?) -> Void
+  on_seek: @[nogc] Fn(I64, Ptr[Void]?) -> Void
+  on_set_position: @[nogc] Fn(I64, Ptr[Void]?) -> Void
+  userdata: Ptr[Void]?
+end
+
+@[repr(C)]
+struct MprisPendingBox
+  flags: U32
+  vol: F64
+  seek_us: I64
+  pos_us: I64
+end
+
+const mpris_bit_play_pause: U32 = 1
+const mpris_bit_play: U32 = 2
+const mpris_bit_pause: U32 = 4
+const mpris_bit_next: U32 = 8
+const mpris_bit_prev: U32 = 16
+const mpris_bit_stop: U32 = 32
+const mpris_bit_quit: U32 = 64
+const mpris_bit_raise: U32 = 128
+const mpris_bit_volume: U32 = 256
+const mpris_bit_seek: U32 = 512
+const mpris_bit_set_pos: U32 = 1024
+
+extern "C" def mpris_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def mpris_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def ythc_mpris_new(cbs: Ptr[YthcMprisCallbacks]) -> Ptr[Void]? = "ythc_mpris_new"
+extern "C" def ythc_mpris_start(m: Ptr[Void]) -> I32 = "ythc_mpris_start"
+extern "C" def ythc_mpris_update(
+  m: Ptr[Void],
+  status: Ptr[U8],
+  volume: F64,
+  position_us: I64,
+  track_id: Ptr[U8],
+  title: Ptr[U8],
+  artist: Ptr[U8],
+  album: Ptr[U8],
+  url: Ptr[U8],
+  art_url: Ptr[U8],
+  length_us: I64
+) -> Void = "ythc_mpris_update"
+extern "C" def ythc_mpris_update_position(m: Ptr[Void], position_us: I64) -> Void = "ythc_mpris_update_position"
+extern "C" def ythc_mpris_stop(m: Ptr[Void]) -> Void = "ythc_mpris_stop"
+extern "C" def ythc_mpris_free(m: Ptr[Void]) -> Void = "ythc_mpris_free"
+
+@[nogc]
+def mpris_cb_play_pause(ud: Ptr[Void]?) -> Void
+  if ud != nil
+    b = bitcast[Ptr[MprisPendingBox]](ud)
+    b.flags = b.flags | mpris_bit_play_pause
+  end
+end
+
+@[nogc]
+def mpris_cb_play(ud: Ptr[Void]?) -> Void
+  if ud != nil
+    b = bitcast[Ptr[MprisPendingBox]](ud)
+    b.flags = b.flags | mpris_bit_play
+  end
+end
+
+@[nogc]
+def mpris_cb_pause(ud: Ptr[Void]?) -> Void
+  if ud != nil
+    b = bitcast[Ptr[MprisPendingBox]](ud)
+    b.flags = b.flags | mpris_bit_pause
+  end
+end
+
+@[nogc]
+def mpris_cb_next(ud: Ptr[Void]?) -> Void
+  if ud != nil
+    b = bitcast[Ptr[MprisPendingBox]](ud)
+    b.flags = b.flags | mpris_bit_next
+  end
+end
+
+@[nogc]
+def mpris_cb_prev(ud: Ptr[Void]?) -> Void
+  if ud != nil
+    b = bitcast[Ptr[MprisPendingBox]](ud)
+    b.flags = b.flags | mpris_bit_prev
+  end
+end
+
+@[nogc]
+def mpris_cb_stop(ud: Ptr[Void]?) -> Void
+  if ud != nil
+    b = bitcast[Ptr[MprisPendingBox]](ud)
+    b.flags = b.flags | mpris_bit_stop
+  end
+end
+
+@[nogc]
+def mpris_cb_quit(ud: Ptr[Void]?) -> Void
+  if ud != nil
+    b = bitcast[Ptr[MprisPendingBox]](ud)
+    b.flags = b.flags | mpris_bit_quit
+  end
+end
+
+@[nogc]
+def mpris_cb_raise(ud: Ptr[Void]?) -> Void
+  if ud != nil
+    b = bitcast[Ptr[MprisPendingBox]](ud)
+    b.flags = b.flags | mpris_bit_raise
+  end
+end
+
+@[nogc]
+def mpris_cb_set_volume(vol: F64, ud: Ptr[Void]?) -> Void
+  if ud != nil
+    b = bitcast[Ptr[MprisPendingBox]](ud)
+    b.vol = vol
+    b.flags = b.flags | mpris_bit_volume
+  end
+end
+
+@[nogc]
+def mpris_cb_seek(offset_us: I64, ud: Ptr[Void]?) -> Void
+  if ud != nil
+    b = bitcast[Ptr[MprisPendingBox]](ud)
+    b.seek_us = offset_us
+    b.flags = b.flags | mpris_bit_seek
+  end
+end
+
+@[nogc]
+def mpris_cb_set_pos(pos_us: I64, ud: Ptr[Void]?) -> Void
+  if ud != nil
+    b = bitcast[Ptr[MprisPendingBox]](ud)
+    b.pos_us = pos_us
+    b.flags = b.flags | mpris_bit_set_pos
+  end
+end
+
+def sanitize_mpris_object_id(id: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < id.len
+    c = id[i]
+    ok = (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '_'
+    if ok
+      out.push(c)
+    else
+      out.push('_')
+    end
+    i += 1
+  end
+  if out.len == 0
+    return "track"
+  end
+  out.as_slice.to_string
+end
+
+class MprisService
+  handle: Ptr[Void]?
+  box: Ptr[MprisPendingBox]?
+  started: Bool
+
+  on_play_pause: (Fn() -> Void)?
+  on_play: (Fn() -> Void)?
+  on_pause: (Fn() -> Void)?
+  on_next: (Fn() -> Void)?
+  on_previous: (Fn() -> Void)?
+  on_stop: (Fn() -> Void)?
+  on_quit: (Fn() -> Void)?
+  on_raise: (Fn() -> Void)?
+  on_volume: (Fn(F64) -> Void)?
+  on_seek: (Fn(F64) -> Void)?
+  on_set_position: (Fn(F64) -> Void)?
+
+  def initialize()
+    @handle = nil
+    @box = nil
+    @started = false
+    @on_play_pause = nil
+    @on_play = nil
+    @on_pause = nil
+    @on_next = nil
+    @on_previous = nil
+    @on_stop = nil
+    @on_quit = nil
+    @on_raise = nil
+    @on_volume = nil
+    @on_seek = nil
+    @on_set_position = nil
+
+    raw = mpris_calloc(1, 32)
+    if raw != nil
+      @box = bitcast[Ptr[MprisPendingBox]](raw)
+      cbs = YthcMprisCallbacks.new(
+        &mpris_cb_play_pause,
+        &mpris_cb_play,
+        &mpris_cb_pause,
+        &mpris_cb_next,
+        &mpris_cb_prev,
+        &mpris_cb_stop,
+        &mpris_cb_quit,
+        &mpris_cb_raise,
+        &mpris_cb_set_volume,
+        &mpris_cb_seek,
+        &mpris_cb_set_pos,
+        bitcast[Ptr[Void]?](raw)
+      )
+      @handle = ythc_mpris_new(&cbs)
+    end
+  end
+
+  def start() -> Bool
+    if @started
+      return true
+    end
+    h = @handle
+    if h == nil
+      return false
+    end
+    @started = ythc_mpris_start(h) != 0
+    @started
+  end
+
+  def dispatch_pending() -> Void
+    b_opt = @box
+    if b_opt == nil
+      return
+    end
+    b: Ptr[MprisPendingBox] = b_opt
+    fl = b.flags
+    if fl == 0
+      return
+    end
+    b.flags = 0
+
+    if (fl & mpris_bit_play_pause) != 0
+      cb = @on_play_pause
+      if cb != nil
+        cb()
+      end
+    end
+    if (fl & mpris_bit_play) != 0
+      cb = @on_play
+      if cb != nil
+        cb()
+      end
+    end
+    if (fl & mpris_bit_pause) != 0
+      cb = @on_pause
+      if cb != nil
+        cb()
+      end
+    end
+    if (fl & mpris_bit_next) != 0
+      cb = @on_next
+      if cb != nil
+        cb()
+      end
+    end
+    if (fl & mpris_bit_prev) != 0
+      cb = @on_previous
+      if cb != nil
+        cb()
+      end
+    end
+    if (fl & mpris_bit_stop) != 0
+      cb = @on_stop
+      if cb != nil
+        cb()
+      end
+    end
+    if (fl & mpris_bit_quit) != 0
+      cb = @on_quit
+      if cb != nil
+        cb()
+      end
+    end
+    if (fl & mpris_bit_raise) != 0
+      cb = @on_raise
+      if cb != nil
+        cb()
+      end
+    end
+    if (fl & mpris_bit_volume) != 0
+      cb = @on_volume
+      if cb != nil
+        cb(b.vol * 100.0)
+      end
+    end
+    if (fl & mpris_bit_seek) != 0
+      cb = @on_seek
+      if cb != nil
+        cb(b.seek_us.to_f64 / 1000000.0)
+      end
+    end
+    if (fl & mpris_bit_set_pos) != 0
+      cb = @on_set_position
+      if cb != nil
+        cb(b.pos_us.to_f64 / 1000000.0)
+      end
+    end
+  end
+
+  def update_playback(state: PlaybackState, track: Track?, volume: F64, position_seconds: F64 = 0.0) -> Void
+    if !@started
+      return
+    end
+    h_opt = @handle
+    if h_opt == nil
+      return
+    end
+    h: Ptr[Void] = h_opt
+    status = "Stopped"
+    if state == PlaybackState.playing
+      status = "Playing"
+    elsif state == PlaybackState.paused
+      status = "Paused"
+    end
+    clamped_vol = volume
+    if clamped_vol < 0.0
+      clamped_vol = 0.0
+    elsif clamped_vol > 1.0
+      clamped_vol = 1.0
+    end
+    pos_us: I64 = 0
+    if position_seconds > 0.0
+      pos_us = (position_seconds * 1000000.0).to_i64
+    end
+
+    if track == nil or track.id.len == 0
+      ythc_mpris_update(h, status.cstr, clamped_vol, pos_us, "", "", "", "", "", "", 0)
+      return
+    end
+    obj_path = "/org/ythc/Track/#{sanitize_mpris_object_id(track.id)}"
+    len_us: I64 = 0
+    if track.duration_seconds > 0
+      len_us = track.duration_seconds * 1000000
+    end
+    w_url = track.watch_url()
+    ythc_mpris_update(
+      h,
+      status.cstr,
+      clamped_vol,
+      pos_us,
+      obj_path.cstr,
+      track.title.cstr,
+      track.artist.cstr,
+      track.album.cstr,
+      w_url.cstr,
+      track.thumbnail_url.cstr,
+      len_us
+    )
+  end
+
+  def update_position(position_seconds: F64) -> Void
+    if !@started
+      return
+    end
+    h_opt = @handle
+    if h_opt == nil
+      return
+    end
+    pos_us: I64 = 0
+    if position_seconds > 0.0
+      pos_us = (position_seconds * 1000000.0).to_i64
+    end
+    ythc_mpris_update_position(h_opt, pos_us)
+  end
+
+  def stop() -> Void
+    h_opt = @handle
+    if h_opt != nil
+      ythc_mpris_stop(h_opt)
+    end
+    @started = false
+  end
+
+  def destroy() -> Void
+    h_opt = @handle
+    if h_opt != nil
+      ythc_mpris_free(h_opt)
+      @handle = nil
+    end
+    b_opt = @box
+    if b_opt != nil
+      mpris_free(bitcast[Ptr[U8]?](b_opt))
+      @box = nil
+    end
+    @started = false
+  end
+end

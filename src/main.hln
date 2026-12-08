@@ -1,0 +1,60 @@
+# YTHC (YouTube H Client) entry point.
+
+import "std/env" as env
+import "std/str" as str
+import "win/events"
+import "win/window"
+import "ythc/controller"
+import "ythc/platform" as platform
+import "ythc/ui"
+
+def main() -> I32
+  args = env.args()
+  if args.len == 2 and (args[1] == "--version" or args[1] == "-V")
+    puts("#{platform.binary_name} #{platform.app_version}")
+    return 0
+  end
+
+  headless = false
+  headless_out = "/tmp/ythc.ppm"
+  backend = DisplayBackend.auto
+  query_parts = Array[String].new()
+
+  i: Usize = 1
+  while i < args.len
+    a = args[i]
+    if a == "--headless"
+      headless = true
+      if i + 1 < args.len and args[i + 1].len > 0 and args[i + 1][0] != '-'
+        headless_out = args[i + 1]
+        i += 1
+      end
+    elsif a == "--backend=wayland"
+      backend = DisplayBackend.wayland
+    elsif a == "--backend=x11" or a == "--backend=xwayland"
+      backend = DisplayBackend.x11
+    elsif a == "--backend=auto"
+      backend = DisplayBackend.auto
+    elsif a == "--backend" and i + 1 < args.len
+      backend = parse_backend_name(args[i + 1])
+      i += 1
+    else
+      query_parts.push(a)
+    end
+    i += 1
+  end
+
+  if headless
+    if !render_headless_preview(headless_out)
+      puts("ythc: failed to write #{headless_out}")
+      return 1
+    end
+    puts("YTHC_HEADLESS_OK #{headless_out}")
+    return 0
+  end
+
+  initial_query = str.join(query_parts, " ")
+  ctrl = Controller.new()
+  ui = YthcUi.new(ctrl, initial_query)
+  ui.run(backend)
+end

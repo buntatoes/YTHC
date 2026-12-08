@@ -1,0 +1,127 @@
+# Crisp anti-aliased vector icons drawn on Canvas using SDF primitives.
+
+import "color"
+import "canvas"
+
+def icon_play(c: Ptr[Canvas], cx: I32, cy: I32, r: I32, col: Color) -> Void
+  fr = r.to_f32
+  fcx = cx.to_f32 + fr * 0.12.to_f32
+  fcy = cy.to_f32
+  x0 = fcx - fr * 0.55.to_f32
+  y0 = fcy - fr * 0.72.to_f32
+  x1 = fcx + fr * 0.75.to_f32
+  y1 = fcy
+  x2 = fcx - fr * 0.55.to_f32
+  y2 = fcy + fr * 0.72.to_f32
+  canvas_fill_triangle_aa(c, x0, y0, x1, y1, x2, y2, col)
+end
+
+def icon_pause(c: Ptr[Canvas], cx: I32, cy: I32, r: I32, col: Color) -> Void
+  bw = (r * 38) / 100
+  if bw < 3
+    bw = 3
+  end
+  bh = (r * 13) / 10
+  gap = bw + 2
+  if gap < 4
+    gap = 4
+  end
+  x_left = cx - gap / 2 - bw
+  x_right = cx + gap / 2
+  y0 = cy - bh / 2
+  canvas_fill_rounded_rect(c, Rect.new(x_left, y0, bw, bh), 1, col, 0, col)
+  canvas_fill_rounded_rect(c, Rect.new(x_right, y0, bw, bh), 1, col, 0, col)
+end
+
+def icon_prev(c: Ptr[Canvas], cx: I32, cy: I32, r: I32, col: Color) -> Void
+  fr = r.to_f32
+  bar_x = cx - (r * 65) / 100
+  bar_h = (r * 12) / 10
+  canvas_fill_rounded_rect(c, Rect.new(bar_x, cy - bar_h / 2, 2, bar_h), 1, col, 0, col)
+  x0 = cx.to_f32 + fr * 0.65.to_f32
+  y0 = cy.to_f32 - fr * 0.62.to_f32
+  x1 = cx.to_f32 - fr * 0.35.to_f32
+  y1 = cy.to_f32
+  x2 = cx.to_f32 + fr * 0.65.to_f32
+  y2 = cy.to_f32 + fr * 0.62.to_f32
+  canvas_fill_triangle_aa(c, x0, y0, x1, y1, x2, y2, col)
+end
+
+def icon_next(c: Ptr[Canvas], cx: I32, cy: I32, r: I32, col: Color) -> Void
+  fr = r.to_f32
+  bar_x = cx + (r * 45) / 100
+  bar_h = (r * 12) / 10
+  canvas_fill_rounded_rect(c, Rect.new(bar_x, cy - bar_h / 2, 2, bar_h), 1, col, 0, col)
+  x0 = cx.to_f32 - fr * 0.65.to_f32
+  y0 = cy.to_f32 - fr * 0.62.to_f32
+  x1 = cx.to_f32 + fr * 0.35.to_f32
+  y1 = cy.to_f32
+  x2 = cx.to_f32 - fr * 0.65.to_f32
+  y2 = cy.to_f32 + fr * 0.62.to_f32
+  canvas_fill_triangle_aa(c, x0, y0, x1, y1, x2, y2, col)
+end
+
+def icon_music_note(c: Ptr[Canvas], cx: I32, cy: I32, r: I32, col: Color) -> Void
+  nr = (r * 32) / 100
+  if nr < 3
+    nr = 3
+  end
+  stem_x = cx + nr / 2
+  top_y = cy - (r * 62) / 100
+  bot_y = cy + (r * 42) / 100
+  canvas_fill_circle(c, cx - nr / 3, bot_y, nr, col)
+  canvas_draw_line_aa(c, stem_x, top_y, stem_x, bot_y, 2.0.to_f32, col)
+  canvas_draw_line_aa(c, stem_x, top_y, stem_x + (r * 45) / 100, top_y + (r * 22) / 100, 2.2.to_f32, col)
+end
+
+def icon_search(c: Ptr[Canvas], cx: I32, cy: I32, r: I32, col: Color) -> Void
+  rad = (r * 58) / 100
+  if rad < 4
+    rad = 4
+  end
+  canvas_draw_ring(c, cx - 2, cy - 2, rad, 1.8.to_f32, col)
+  hx0 = cx - 2 + (rad * 7) / 10
+  hy0 = cy - 2 + (rad * 7) / 10
+  hx1 = cx + (r * 78) / 100
+  hy1 = cy + (r * 78) / 100
+  canvas_draw_line_aa(c, hx0, hy0, hx1, hy1, 2.0.to_f32, col)
+end
+
+def icon_plus(c: Ptr[Canvas], cx: I32, cy: I32, r: I32, col: Color) -> Void
+  canvas_draw_line_aa(c, cx - r, cy, cx + r, cy, 1.8.to_f32, col)
+  canvas_draw_line_aa(c, cx, cy - r, cx, cy + r, 1.8.to_f32, col)
+end
+
+def icon_close(c: Ptr[Canvas], cx: I32, cy: I32, r: I32, col: Color) -> Void
+  canvas_draw_line_aa(c, cx - r, cy - r, cx + r, cy + r, 1.8.to_f32, col)
+  canvas_draw_line_aa(c, cx - r, cy + r, cx + r, cy - r, 1.8.to_f32, col)
+end
+
+def icon_refresh(c: Ptr[Canvas], cx: I32, cy: I32, r: I32, col: Color) -> Void
+  canvas_draw_ring(c, cx, cy, r - 1, 1.7.to_f32, col)
+  canvas_fill_triangle_aa(c, (cx + r - 3).to_f32, (cy - 4).to_f32, (cx + r + 2).to_f32, (cy - 1).to_f32, (cx + r - 3).to_f32, (cy + 2).to_f32, col)
+end
+
+def icon_volume(c: Ptr[Canvas], cx: I32, cy: I32, r: I32, muted: Bool, col: Color) -> Void
+  sx = cx - (r * 35) / 100
+  canvas_fill_rounded_rect(c, Rect.new(sx - 3, cy - 3, 4, 6), 1, col, 0, col)
+  canvas_fill_triangle_aa(c, (sx - 1).to_f32, (cy - 3).to_f32, (sx + 5).to_f32, (cy - 7).to_f32, (sx + 5).to_f32, (cy + 7).to_f32, col)
+  canvas_fill_triangle_aa(c, (sx - 1).to_f32, (cy + 3).to_f32, (sx + 5).to_f32, (cy - 7).to_f32, (sx + 5).to_f32, (cy + 7).to_f32, col)
+  if muted
+    canvas_draw_line_aa(c, cx + 2, cy - 4, cx + 8, cy + 4, 1.8.to_f32, col)
+    canvas_draw_line_aa(c, cx + 2, cy + 4, cx + 8, cy - 4, 1.8.to_f32, col)
+  else
+    canvas_draw_line_aa(c, cx + 3, cy - 3, cx + 5, cy, 1.5.to_f32, col)
+    canvas_draw_line_aa(c, cx + 5, cy, cx + 3, cy + 3, 1.5.to_f32, col)
+    canvas_draw_line_aa(c, cx + 6, cy - 5, cx + 9, cy, 1.5.to_f32, col)
+    canvas_draw_line_aa(c, cx + 9, cy, cx + 6, cy + 5, 1.5.to_f32, col)
+  end
+end
+
+def icon_playlist(c: Ptr[Canvas], cx: I32, cy: I32, r: I32, col: Color) -> Void
+  lx = cx - (r * 65) / 100
+  rx = cx + (r * 65) / 100
+  canvas_draw_line_aa(c, lx, cy - 4, rx, cy - 4, 1.7.to_f32, col)
+  canvas_draw_line_aa(c, lx, cy, rx, cy, 1.7.to_f32, col)
+  canvas_draw_line_aa(c, lx, cy + 4, cx + 1, cy + 4, 1.7.to_f32, col)
+end

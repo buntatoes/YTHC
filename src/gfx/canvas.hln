@@ -1,0 +1,999 @@
+# Low-level @[nogc] 2D software framebuffer renderer with clip stack,
+# linear gradients, alpha-blended SDF rounded rectangles, soft drop shadows,
+# crisp inner highlights, anti-aliased circles/lines/triangles, rounded bitmap
+# blitting, FreeType / 8x8 text rendering with ellipsis, and headless PPM export.
+
+import "color"
+import "font8x8"
+import "font"
+
+extern "C" def hlg_open(path: Ptr[U8], flags: I32, mode: U32) -> I32 = "open"
+extern "C" def hlg_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "write"
+extern "C" def hlg_close(fd: I32) -> I32 = "close"
+
+const max_clip_depth: Usize = 16
+
+struct Rect
+  x: I32
+  y: I32
+  w: I32
+  h: I32
+end
+
+@[nogc]
+def rect_new(x: I32, y: I32, w: I32, h: I32) -> Rect
+  Rect.new(x, y, w, h)
+end
+
+@[nogc]
+def rect_contains(r: Rect, px: I32, py: I32) -> Bool
+  px >= r.x and py >= r.y and px < (r.x + r.w) and py < (r.y + r.h)
+end
+
+@[nogc]
+def rect_intersect(a: Rect, b: Rect) -> Rect
+  x0 = a.x
+  if b.x > x0
+    x0 = b.x
+  end
+  y0 = a.y
+  if b.y > y0
+    y0 = b.y
+  end
+  x1 = a.x + a.w
+  if (b.x + b.w) < x1
+    x1 = b.x + b.w
+  end
+  y1 = a.y + a.h
+  if (b.y + b.h) < y1
+    y1 = b.y + b.h
+  end
+  w = x1 - x0
+  if w < 0
+    w = 0
+  end
+  h = y1 - y0
+  if h < 0
+    h = 0
+  end
+  Rect.new(x0, y0, w, h)
+end
+
+@[nogc]
+def fast_sqrt_f32(v: F32) -> F32
+  if v <= 0.0.to_f32
+    return 0.0.to_f32
+  end
+  x = v
+  if x < 1.0.to_f32
+    x = 1.0.to_f32
+  end
+  i: I32 = 0
+  while i < 8
+    x = 0.5.to_f32 * (x + v / x)
+    i += 1
+  end
+  x
+end
+
+struct Canvas
+  pixels: Ptr[U32]
+  width: I32
+  height: I32
+  stride: I32
+  clip_stack: StaticArray[Rect, 16]
+  clip_depth: Usize
+  font: Ptr[FontEngine]?
+end
+
+@[nogc]
+def canvas_init(pixels: Ptr[U32], width: I32, height: I32) -> Canvas
+  clips = StaticArray[Rect, 16].zero()
+  clips[0] = Rect.new(0, 0, width, height)
+  Canvas.new(pixels, width, height, width, clips, 1, nil)
+end
+
+@[nogc]
+def canvas_set_font(c: Ptr[Canvas], fe: Ptr[FontEngine]?) -> Void
+  c.font = fe
+end
+
+@[nogc]
+def canvas_clip(c: Ptr[Canvas]) -> Rect
+  if c.clip_depth == 0
+    return Rect.new(0, 0, c.width, c.height)
+  end
+  c.clip_stack[c.clip_depth - 1]
+end
+
+@[nogc]
+def canvas_push_clip(c: Ptr[Canvas], r: Rect) -> Void
+  if c.clip_depth >= max_clip_depth
+    return
+  end
+  cur = canvas_clip(c)
+  c.clip_stack[c.clip_depth] = rect_intersect(cur, r)
+  c.clip_depth = c.clip_depth + 1
+end
+
+@[nogc]
+def canvas_pop_clip(c: Ptr[Canvas]) -> Void
+  if c.clip_depth > 1
+    c.clip_depth = c.clip_depth - 1
+  end
+end
+
+@[nogc]
+def canvas_clear(c: Ptr[Canvas], col: Color) -> Void
+  px = color_to_argb(Color.new(col.r, col.g, col.b, 255))
+  total = c.width.to_usize * c.height.to_usize
+  i: Usize = 0
+  while i < total
+    c.pixels[i] = px
+    i += 1
+  end
+end
+
+@[nogc]
+def canvas_clear_gradient(c: Ptr[Canvas], top_col: Color, bottom_col: Color) -> Void
+  if c.width <= 0 or c.height <= 0
+    return
+  end
+  denom = (c.height - 1).to_f32
+  if denom < 1.0.to_f32
+    denom = 1.0.to_f32
+  end
+  y: I32 = 0
+  while y < c.height
+    t = y.to_f32 / denom
+    row_col = color_lerp(top_col, bottom_col, t)
+    px = color_to_argb(Color.new(row_col.r, row_col.g, row_col.b, 255))
+    row_off = y * c.stride
+    x: I32 = 0
+    while x < c.width
+      c.pixels[(row_off + x).to_usize] = px
+      x += 1
+    end
+    y += 1
+  end
+end
+
+@[nogc]
+def canvas_get_pixel(c: Ptr[Canvas], x: I32, y: I32) -> U32
+  if x < 0 or y < 0 or x >= c.width or y >= c.height
+    return 0
+  end
+  c.pixels[(y * c.stride + x).to_usize]
+end
+
+@[nogc]
+def canvas_blend_pixel(c: Ptr[Canvas], x: I32, y: I32, col: Color, alpha: U8) -> Void
+  clip = canvas_clip(c)
+  if x < clip.x or y < clip.y or x >= (clip.x + clip.w) or y >= (clip.y + clip.h)
+    return
+  end
+  idx = (y * c.stride + x).to_usize
+  c.pixels[idx] = blend_argb_over(c.pixels[idx], col, alpha)
+end
+
+@[nogc]
+def canvas_fill_rect(c: Ptr[Canvas], r: Rect, col: Color) -> Void
+  if col.a == 0 or r.w <= 0 or r.h <= 0
+    return
+  end
+  vis = rect_intersect(r, canvas_clip(c))
+  if vis.w <= 0 or vis.h <= 0
+    return
+  end
+  solid = col.a == 255
+  solid_px = color_to_argb(col)
+  y = vis.y
+  y_end = vis.y + vis.h
+  x_end = vis.x + vis.w
+  while y < y_end
+    row_off = y * c.stride
+    x = vis.x
+    if solid
+      while x < x_end
+        c.pixels[(row_off + x).to_usize] = solid_px
+        x += 1
+      end
+    else
+      while x < x_end
+        idx = (row_off + x).to_usize
+        c.pixels[idx] = blend_argb_over(c.pixels[idx], col, col.a)
+        x += 1
+      end
+    end
+    y += 1
+  end
+end
+
+@[nogc]
+def sdf_rounded_box(px: F32, py: F32, cx: F32, cy: F32, hx: F32, hy: F32, rad: F32) -> F32
+  dx = px - cx
+  if dx < 0.0.to_f32
+    dx = 0.0.to_f32 - dx
+  end
+  dy = py - cy
+  if dy < 0.0.to_f32
+    dy = 0.0.to_f32 - dy
+  end
+  qx = dx - (hx - rad)
+  qy = dy - (hy - rad)
+  ox = qx
+  if ox < 0.0.to_f32
+    ox = 0.0.to_f32
+  end
+  oy = qy
+  if oy < 0.0.to_f32
+    oy = 0.0.to_f32
+  end
+  outside = fast_sqrt_f32(ox * ox + oy * oy)
+  inside = qx
+  if qy > inside
+    inside = qy
+  end
+  if inside > 0.0.to_f32
+    inside = 0.0.to_f32
+  end
+  outside + inside - rad
+end
+
+@[nogc]
+def canvas_fill_rounded_rect(
+  c: Ptr[Canvas],
+  r: Rect,
+  radius: I32,
+  fill: Color,
+  border_w: I32,
+  border_col: Color
+) -> Void
+  if r.w <= 0 or r.h <= 0
+    return
+  end
+  vis = rect_intersect(r, canvas_clip(c))
+  if vis.w <= 0 or vis.h <= 0
+    return
+  end
+  rad_i = radius
+  if rad_i < 0
+    rad_i = 0
+  end
+  max_rad = r.w / 2
+  if (r.h / 2) < max_rad
+    max_rad = r.h / 2
+  end
+  if rad_i > max_rad
+    rad_i = max_rad
+  end
+
+  cx = r.x.to_f32 + r.w.to_f32 * 0.5.to_f32
+  cy = r.y.to_f32 + r.h.to_f32 * 0.5.to_f32
+  hx = r.w.to_f32 * 0.5.to_f32
+  hy = r.h.to_f32 * 0.5.to_f32
+  rad = rad_i.to_f32
+  bw = border_w.to_f32
+  solid_fill = fill.a == 255
+  solid_fill_px = color_to_argb(fill)
+  solid_bdr = border_w > 0 and border_col.a == 255
+  solid_bdr_px = color_to_argb(border_col)
+  mid_y0 = r.y + rad_i + 1
+  mid_y1 = r.y + r.h - rad_i - 1
+  in_x0 = r.x + border_w
+  in_x1 = r.x + r.w - border_w
+
+  y = vis.y
+  y_end = vis.y + vis.h
+  x_end = vis.x + vis.w
+  while y < y_end
+    row_off = y * c.stride
+    if y >= mid_y0 and y < mid_y1
+      x = vis.x
+      while x < x_end
+        if border_w > 0 and border_col.a > 0 and (x < in_x0 or x >= in_x1)
+          if solid_bdr
+            c.pixels[(row_off + x).to_usize] = solid_bdr_px
+          else
+            idx = (row_off + x).to_usize
+            c.pixels[idx] = blend_argb_over(c.pixels[idx], border_col, border_col.a)
+          end
+        elsif fill.a > 0
+          if solid_fill
+            c.pixels[(row_off + x).to_usize] = solid_fill_px
+          else
+            idx = (row_off + x).to_usize
+            c.pixels[idx] = blend_argb_over(c.pixels[idx], fill, fill.a)
+          end
+        end
+        x += 1
+      end
+    else
+      py = y.to_f32 + 0.5.to_f32
+      x = vis.x
+      while x < x_end
+        px = x.to_f32 + 0.5.to_f32
+        d = sdf_rounded_box(px, py, cx, cy, hx, hy, rad)
+        if d < 0.75.to_f32
+          cov = 0.75.to_f32 - d
+          if cov > 1.0.to_f32
+            cov = 1.0.to_f32
+          elsif cov < 0.0.to_f32
+            cov = 0.0.to_f32
+          end
+          col = fill
+          if border_w > 0 and border_col.a > 0 and d > (0.0.to_f32 - bw)
+            col = border_col
+          end
+          if col.a > 0
+            a_eff = (col.a.to_f32 * cov + 0.5.to_f32).to_u8
+            idx = (row_off + x).to_usize
+            c.pixels[idx] = blend_argb_over(c.pixels[idx], col, a_eff)
+          end
+        end
+        x += 1
+      end
+    end
+    y += 1
+  end
+end
+
+@[nogc]
+def canvas_fill_rounded_gradient(
+  c: Ptr[Canvas],
+  r: Rect,
+  radius: I32,
+  col_a: Color,
+  col_b: Color,
+  horizontal: Bool,
+  border_w: I32,
+  border_col: Color,
+  top_highlight: Color
+) -> Void
+  if r.w <= 0 or r.h <= 0
+    return
+  end
+  vis = rect_intersect(r, canvas_clip(c))
+  if vis.w <= 0 or vis.h <= 0
+    return
+  end
+  rad_i = radius
+  if rad_i < 0
+    rad_i = 0
+  end
+  max_rad = r.w / 2
+  if (r.h / 2) < max_rad
+    max_rad = r.h / 2
+  end
+  if rad_i > max_rad
+    rad_i = max_rad
+  end
+
+  cx = r.x.to_f32 + r.w.to_f32 * 0.5.to_f32
+  cy = r.y.to_f32 + r.h.to_f32 * 0.5.to_f32
+  hx = r.w.to_f32 * 0.5.to_f32
+  hy = r.h.to_f32 * 0.5.to_f32
+  rad = rad_i.to_f32
+  bw = border_w.to_f32
+  inv_w = 1.0.to_f32 / (r.w.to_f32)
+  inv_h = 1.0.to_f32 / (r.h.to_f32)
+  mid_y0 = r.y + rad_i + 1
+  mid_y1 = r.y + r.h - rad_i - 1
+  in_x0 = r.x + border_w
+  in_x1 = r.x + r.w - border_w
+  solid_bdr = border_w > 0 and border_col.a == 255
+  solid_bdr_px = color_to_argb(border_col)
+
+  y = vis.y
+  y_end = vis.y + vis.h
+  x_end = vis.x + vis.w
+  while y < y_end
+    row_off = y * c.stride
+    tv = (y - r.y).to_f32 * inv_h
+    row_fill = color_lerp(col_a, col_b, tv)
+    is_top_line = (y == r.y + border_w) and top_highlight.a > 0
+
+    if y >= mid_y0 and y < mid_y1 and !is_top_line
+      if !horizontal and row_fill.a == 255
+        row_px = color_to_argb(row_fill)
+        x = vis.x
+        while x < x_end
+          if border_w > 0 and border_col.a > 0 and (x < in_x0 or x >= in_x1)
+            if solid_bdr
+              c.pixels[(row_off + x).to_usize] = solid_bdr_px
+            else
+              idx = (row_off + x).to_usize
+              c.pixels[idx] = blend_argb_over(c.pixels[idx], border_col, border_col.a)
+            end
+          else
+            c.pixels[(row_off + x).to_usize] = row_px
+          end
+          x += 1
+        end
+      else
+        x = vis.x
+        while x < x_end
+          if border_w > 0 and border_col.a > 0 and (x < in_x0 or x >= in_x1)
+            if solid_bdr
+              c.pixels[(row_off + x).to_usize] = solid_bdr_px
+            else
+              idx = (row_off + x).to_usize
+              c.pixels[idx] = blend_argb_over(c.pixels[idx], border_col, border_col.a)
+            end
+          else
+            col = row_fill
+            if horizontal
+              col = color_lerp(col_a, col_b, (x - r.x).to_f32 * inv_w)
+            end
+            if col.a == 255
+              c.pixels[(row_off + x).to_usize] = color_to_argb(col)
+            elsif col.a > 0
+              idx = (row_off + x).to_usize
+              c.pixels[idx] = blend_argb_over(c.pixels[idx], col, col.a)
+            end
+          end
+          x += 1
+        end
+      end
+    else
+      py = y.to_f32 + 0.5.to_f32
+      x = vis.x
+      while x < x_end
+        px = x.to_f32 + 0.5.to_f32
+        d = sdf_rounded_box(px, py, cx, cy, hx, hy, rad)
+        if d < 0.75.to_f32
+          cov = 0.75.to_f32 - d
+          if cov > 1.0.to_f32
+            cov = 1.0.to_f32
+          elsif cov < 0.0.to_f32
+            cov = 0.0.to_f32
+          end
+          col = row_fill
+          if horizontal
+            th = (x - r.x).to_f32 * inv_w
+            col = color_lerp(col_a, col_b, th)
+          end
+          in_border = border_w > 0 and border_col.a > 0 and d > (0.0.to_f32 - bw)
+          if in_border
+            col = border_col
+          end
+          if col.a > 0
+            a_eff = (col.a.to_f32 * cov + 0.5.to_f32).to_u8
+            idx = (row_off + x).to_usize
+            c.pixels[idx] = blend_argb_over(c.pixels[idx], col, a_eff)
+            if !in_border and is_top_line
+              ha = (top_highlight.a.to_f32 * cov + 0.5.to_f32).to_u8
+              c.pixels[idx] = blend_argb_over(c.pixels[idx], top_highlight, ha)
+            end
+          end
+        end
+        x += 1
+      end
+    end
+    y += 1
+  end
+end
+
+@[nogc]
+def canvas_fill_shadow(c: Ptr[Canvas], r: Rect, radius: I32, blur: I32, offset_y: I32, col: Color) -> Void
+  if col.a == 0 or r.w <= 0 or r.h <= 0
+    return
+  end
+  pad = blur
+  if pad < 2
+    pad = 2
+  end
+  box = Rect.new(r.x - pad, r.y + offset_y - pad / 2, r.w + pad * 2, r.h + pad * 2)
+  vis = rect_intersect(box, canvas_clip(c))
+  if vis.w <= 0 or vis.h <= 0
+    return
+  end
+  cx = r.x.to_f32 + r.w.to_f32 * 0.5.to_f32
+  cy = (r.y + offset_y).to_f32 + r.h.to_f32 * 0.5.to_f32
+  hx = r.w.to_f32 * 0.5.to_f32
+  hy = r.h.to_f32 * 0.5.to_f32
+  rad = radius.to_f32
+  fblur = pad.to_f32
+
+  skip_x0 = r.x + radius + 1
+  skip_x1 = r.x + r.w - radius - 1
+  skip_y0 = r.y + radius + 1
+  skip_y1 = r.y + r.h - radius - 1
+
+  y = vis.y
+  y_end = vis.y + vis.h
+  x_end = vis.x + vis.w
+  while y < y_end
+    py = y.to_f32 + 0.5.to_f32
+    row_off = y * c.stride
+    in_skip_y = (y >= skip_y0 and y < skip_y1 and skip_x1 > skip_x0)
+    x = vis.x
+    while x < x_end
+      if in_skip_y and x >= skip_x0 and x < skip_x1
+        x = skip_x1
+        next
+      end
+      px = x.to_f32 + 0.5.to_f32
+      d = sdf_rounded_box(px, py, cx, cy, hx, hy, rad)
+      if d < fblur
+        t: F32 = 1.0.to_f32
+        if d > 0.0.to_f32
+          t = 1.0.to_f32 - (d / fblur)
+          t = t * t
+        end
+        a_eff = (col.a.to_f32 * t + 0.5.to_f32).to_u8
+        if a_eff > 0
+          idx = (row_off + x).to_usize
+          c.pixels[idx] = blend_argb_over(c.pixels[idx], col, a_eff)
+        end
+      end
+      x += 1
+    end
+    y += 1
+  end
+end
+
+@[nogc]
+def canvas_fill_circle(c: Ptr[Canvas], cx: I32, cy: I32, radius: I32, col: Color) -> Void
+  if radius <= 0 or col.a == 0
+    return
+  end
+  box = Rect.new(cx - radius - 1, cy - radius - 1, radius * 2 + 2, radius * 2 + 2)
+  vis = rect_intersect(box, canvas_clip(c))
+  if vis.w <= 0 or vis.h <= 0
+    return
+  end
+  f_cx = cx.to_f32 + 0.5.to_f32
+  f_cy = cy.to_f32 + 0.5.to_f32
+  f_r = radius.to_f32
+  y = vis.y
+  y_end = vis.y + vis.h
+  x_end = vis.x + vis.w
+  while y < y_end
+    dy = (y.to_f32 + 0.5.to_f32) - f_cy
+    row_off = y * c.stride
+    x = vis.x
+    while x < x_end
+      dx = (x.to_f32 + 0.5.to_f32) - f_cx
+      dist = fast_sqrt_f32(dx * dx + dy * dy)
+      d = dist - f_r
+      if d < 0.75.to_f32
+        cov = 0.75.to_f32 - d
+        if cov > 1.0.to_f32
+          cov = 1.0.to_f32
+        elsif cov < 0.0.to_f32
+          cov = 0.0.to_f32
+        end
+        a_eff = (col.a.to_f32 * cov + 0.5.to_f32).to_u8
+        idx = (row_off + x).to_usize
+        c.pixels[idx] = blend_argb_over(c.pixels[idx], col, a_eff)
+      end
+      x += 1
+    end
+    y += 1
+  end
+end
+
+@[nogc]
+def canvas_draw_ring(c: Ptr[Canvas], cx: I32, cy: I32, radius: I32, thickness: F32, col: Color) -> Void
+  if radius <= 0 or col.a == 0
+    return
+  end
+  pad = thickness.to_i32 + 2
+  box = Rect.new(cx - radius - pad, cy - radius - pad, (radius + pad) * 2 + 1, (radius + pad) * 2 + 1)
+  vis = rect_intersect(box, canvas_clip(c))
+  if vis.w <= 0 or vis.h <= 0
+    return
+  end
+  f_cx = cx.to_f32 + 0.5.to_f32
+  f_cy = cy.to_f32 + 0.5.to_f32
+  f_r = radius.to_f32
+  half_t = thickness * 0.5.to_f32
+  y = vis.y
+  y_end = vis.y + vis.h
+  x_end = vis.x + vis.w
+  while y < y_end
+    dy = (y.to_f32 + 0.5.to_f32) - f_cy
+    row_off = y * c.stride
+    x = vis.x
+    while x < x_end
+      dx = (x.to_f32 + 0.5.to_f32) - f_cx
+      dist = fast_sqrt_f32(dx * dx + dy * dy)
+      d = dist - f_r
+      if d < 0.0.to_f32
+        d = 0.0.to_f32 - d
+      end
+      d = d - half_t
+      if d < 0.75.to_f32
+        cov = 0.75.to_f32 - d
+        if cov > 1.0.to_f32
+          cov = 1.0.to_f32
+        elsif cov < 0.0.to_f32
+          cov = 0.0.to_f32
+        end
+        a_eff = (col.a.to_f32 * cov + 0.5.to_f32).to_u8
+        idx = (row_off + x).to_usize
+        c.pixels[idx] = blend_argb_over(c.pixels[idx], col, a_eff)
+      end
+      x += 1
+    end
+    y += 1
+  end
+end
+
+@[nogc]
+def canvas_draw_line_aa(c: Ptr[Canvas], x0: I32, y0: I32, x1: I32, y1: I32, thickness: F32, col: Color) -> Void
+  if col.a == 0
+    return
+  end
+  min_x = x0
+  max_x = x1
+  if x1 < min_x
+    min_x = x1
+    max_x = x0
+  end
+  min_y = y0
+  max_y = y1
+  if y1 < min_y
+    min_y = y1
+    max_y = y0
+  end
+  pad = thickness.to_i32 + 2
+  box = Rect.new(min_x - pad, min_y - pad, (max_x - min_x) + pad * 2 + 1, (max_y - min_y) + pad * 2 + 1)
+  vis = rect_intersect(box, canvas_clip(c))
+  if vis.w <= 0 or vis.h <= 0
+    return
+  end
+
+  ax = x0.to_f32 + 0.5.to_f32
+  ay = y0.to_f32 + 0.5.to_f32
+  bx = x1.to_f32 + 0.5.to_f32
+  by = y1.to_f32 + 0.5.to_f32
+  abx = bx - ax
+  aby = by - ay
+  ab_len2 = abx * abx + aby * aby
+  half_t = thickness * 0.5.to_f32
+
+  y = vis.y
+  y_end = vis.y + vis.h
+  x_end = vis.x + vis.w
+  while y < y_end
+    py = y.to_f32 + 0.5.to_f32
+    row_off = y * c.stride
+    x = vis.x
+    while x < x_end
+      px = x.to_f32 + 0.5.to_f32
+      t: F32 = 0.0.to_f32
+      if ab_len2 > 0.0001.to_f32
+        t = ((px - ax) * abx + (py - ay) * aby) / ab_len2
+        if t < 0.0.to_f32
+          t = 0.0.to_f32
+        elsif t > 1.0.to_f32
+          t = 1.0.to_f32
+        end
+      end
+      qx = ax + abx * t
+      qy = ay + aby * t
+      dist = fast_sqrt_f32((px - qx) * (px - qx) + (py - qy) * (py - qy)) - half_t
+      if dist < 0.75.to_f32
+        cov = 0.75.to_f32 - dist
+        if cov > 1.0.to_f32
+          cov = 1.0.to_f32
+        elsif cov < 0.0.to_f32
+          cov = 0.0.to_f32
+        end
+        a_eff = (col.a.to_f32 * cov + 0.5.to_f32).to_u8
+        idx = (row_off + x).to_usize
+        c.pixels[idx] = blend_argb_over(c.pixels[idx], col, a_eff)
+      end
+      x += 1
+    end
+    y += 1
+  end
+end
+
+@[nogc]
+def canvas_draw_line_aaf(c: Ptr[Canvas], x0: F32, y0: F32, x1: F32, y1: F32, thickness: F32, col: Color) -> Void
+  if col.a == 0
+    return
+  end
+  min_x = x0
+  max_x = x1
+  if x1 < min_x
+    min_x = x1
+    max_x = x0
+  end
+  min_y = y0
+  max_y = y1
+  if y1 < min_y
+    min_y = y1
+    max_y = y0
+  end
+  pad = thickness.to_i32 + 2
+  box = Rect.new(min_x.to_i32 - pad, min_y.to_i32 - pad, (max_x - min_x).to_i32 + pad * 2 + 2, (max_y - min_y).to_i32 + pad * 2 + 2)
+  vis = rect_intersect(box, canvas_clip(c))
+  if vis.w <= 0 or vis.h <= 0
+    return
+  end
+
+  abx = x1 - x0
+  aby = y1 - y0
+  ab_len2 = abx * abx + aby * aby
+  half_t = thickness * 0.5.to_f32
+
+  y = vis.y
+  y_end = vis.y + vis.h
+  x_end = vis.x + vis.w
+  while y < y_end
+    py = y.to_f32 + 0.5.to_f32
+    row_off = y * c.stride
+    x = vis.x
+    while x < x_end
+      px = x.to_f32 + 0.5.to_f32
+      t: F32 = 0.0.to_f32
+      if ab_len2 > 0.0001.to_f32
+        t = ((px - x0) * abx + (py - y0) * aby) / ab_len2
+        if t < 0.0.to_f32
+          t = 0.0.to_f32
+        elsif t > 1.0.to_f32
+          t = 1.0.to_f32
+        end
+      end
+      qx = x0 + abx * t
+      qy = y0 + aby * t
+      dist = fast_sqrt_f32((px - qx) * (px - qx) + (py - qy) * (py - qy)) - half_t
+      if dist < 0.75.to_f32
+        cov = 0.75.to_f32 - dist
+        if cov > 1.0.to_f32
+          cov = 1.0.to_f32
+        elsif cov < 0.0.to_f32
+          cov = 0.0.to_f32
+        end
+        a_eff = (col.a.to_f32 * cov + 0.5.to_f32).to_u8
+        idx = (row_off + x).to_usize
+        c.pixels[idx] = blend_argb_over(c.pixels[idx], col, a_eff)
+      end
+      x += 1
+    end
+    y += 1
+  end
+end
+
+@[nogc]
+def canvas_fill_triangle_aa(c: Ptr[Canvas], x0: F32, y0: F32, x1: F32, y1: F32, x2: F32, y2: F32, col: Color) -> Void
+  if col.a == 0
+    return
+  end
+  min_x = x0
+  if x1 < min_x
+    min_x = x1
+  end
+  if x2 < min_x
+    min_x = x2
+  end
+  max_x = x0
+  if x1 > max_x
+    max_x = x1
+  end
+  if x2 > max_x
+    max_x = x2
+  end
+  min_y = y0
+  if y1 < min_y
+    min_y = y1
+  end
+  if y2 < min_y
+    min_y = y2
+  end
+  max_y = y0
+  if y1 > max_y
+    max_y = y1
+  end
+  if y2 > max_y
+    max_y = y2
+  end
+  box = Rect.new(min_x.to_i32 - 1, min_y.to_i32 - 1, (max_x - min_x).to_i32 + 4, (max_y - min_y).to_i32 + 4)
+  vis = rect_intersect(box, canvas_clip(c))
+  if vis.w <= 0 or vis.h <= 0
+    return
+  end
+
+  area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+  if area == 0.0.to_f32
+    return
+  end
+  sign: F32 = 1.0.to_f32
+  if area < 0.0.to_f32
+    sign = -1.0.to_f32
+  end
+
+  y = vis.y
+  y_end = vis.y + vis.h
+  x_end = vis.x + vis.w
+  while y < y_end
+    py = y.to_f32 + 0.5.to_f32
+    row_off = y * c.stride
+    x = vis.x
+    while x < x_end
+      px = x.to_f32 + 0.5.to_f32
+      e0 = ((x1 - x0) * (py - y0) - (y1 - y0) * (px - x0)) * sign
+      e1 = ((x2 - x1) * (py - y1) - (y2 - y1) * (px - x1)) * sign
+      e2 = ((x0 - x2) * (py - y2) - (y0 - y2) * (px - x2)) * sign
+      if e0 >= 0.0.to_f32 and e1 >= 0.0.to_f32 and e2 >= 0.0.to_f32
+        idx = (row_off + x).to_usize
+        c.pixels[idx] = blend_argb_over(c.pixels[idx], col, col.a)
+      end
+      x += 1
+    end
+    y += 1
+  end
+end
+
+@[nogc]
+def canvas_blit_argb_rounded(c: Ptr[Canvas], dst: Rect, radius: I32, src_px: Ptr[U32], src_w: I32, src_h: I32) -> Void
+  if dst.w <= 0 or dst.h <= 0 or src_w <= 0 or src_h <= 0
+    return
+  end
+  vis = rect_intersect(dst, canvas_clip(c))
+  if vis.w <= 0 or vis.h <= 0
+    return
+  end
+  rad_i = radius
+  if rad_i < 0
+    rad_i = 0
+  end
+  max_rad = dst.w / 2
+  if (dst.h / 2) < max_rad
+    max_rad = dst.h / 2
+  end
+  if rad_i > max_rad
+    rad_i = max_rad
+  end
+  cx = dst.x.to_f32 + dst.w.to_f32 * 0.5.to_f32
+  cy = dst.y.to_f32 + dst.h.to_f32 * 0.5.to_f32
+  hx = dst.w.to_f32 * 0.5.to_f32
+  hy = dst.h.to_f32 * 0.5.to_f32
+  rad = rad_i.to_f32
+
+  y = vis.y
+  y_end = vis.y + vis.h
+  x_end = vis.x + vis.w
+  while y < y_end
+    py = y.to_f32 + 0.5.to_f32
+    sy = ((y - dst.y) * src_h) / dst.h
+    if sy < 0
+      sy = 0
+    elsif sy >= src_h
+      sy = src_h - 1
+    end
+    row_off = y * c.stride
+    srow_off = sy * src_w
+    x = vis.x
+    while x < x_end
+      px = x.to_f32 + 0.5.to_f32
+      d = sdf_rounded_box(px, py, cx, cy, hx, hy, rad)
+      if d < 0.75.to_f32
+        cov = 0.75.to_f32 - d
+        if cov > 1.0.to_f32
+          cov = 1.0.to_f32
+        elsif cov < 0.0.to_f32
+          cov = 0.0.to_f32
+        end
+        sx = ((x - dst.x) * src_w) / dst.w
+        if sx < 0
+          sx = 0
+        elsif sx >= src_w
+          sx = src_w - 1
+        end
+        sp = src_px[(srow_off + sx).to_usize]
+        sc = argb_to_color(sp)
+        a_eff = (sc.a.to_f32 * cov + 0.5.to_f32).to_u8
+        idx = (row_off + x).to_usize
+        c.pixels[idx] = blend_argb_over(c.pixels[idx], sc, a_eff)
+      end
+      x += 1
+    end
+    y += 1
+  end
+end
+
+@[nogc]
+def canvas_draw_text_raw_px(
+  c: Ptr[Canvas],
+  x: I32,
+  y: I32,
+  ptr: Ptr[U8],
+  len: Usize,
+  px_size: I32,
+  bold: Bool,
+  col: Color
+) -> Void
+  clip = canvas_clip(c)
+  font_draw_raw(c.font, c.pixels, c.stride, clip.x, clip.y, clip.w, clip.h, x, y, ptr, len, px_size, bold, col)
+end
+
+def canvas_draw_text_px(c: Ptr[Canvas], x: I32, y: I32, text: String, px_size: I32, bold: Bool, col: Color) -> Void
+  canvas_draw_text_raw_px(c, x, y, text.cstr, text.len, px_size, bold, col)
+end
+
+def canvas_measure_text_px(c: Ptr[Canvas], text: String, px_size: I32, bold: Bool) -> I32
+  font_measure_raw(c.font, text.cstr, text.len, px_size, bold)
+end
+
+def canvas_text_height_px(c: Ptr[Canvas], px_size: I32, bold: Bool) -> I32
+  font_line_height_px(c.font, px_size, bold)
+end
+
+def canvas_ellipsize(c: Ptr[Canvas], text: String, max_w: I32, px_size: I32, bold: Bool) -> String
+  if max_w <= 12 or text.len == 0
+    return ""
+  end
+  if canvas_measure_text_px(c, text, px_size, bold) <= max_w
+    return text
+  end
+  dots = "..."
+  dots_w = canvas_measure_text_px(c, dots, px_size, bold)
+  if dots_w >= max_w
+    return ""
+  end
+  # Binary search over UTF-8 codepoint boundaries
+  best: Usize = 0
+  lo: Usize = 0
+  hi: Usize = text.len
+  while lo <= hi
+    mid = (lo + hi) / 2
+    # Back off to valid UTF-8 boundary
+    cut = mid
+    while cut > 0 and (text[cut] & 0xC0) == 0x80
+      cut -= 1
+    end
+    cand = text.slice(0, cut).to_string + dots
+    if canvas_measure_text_px(c, cand, px_size, bold) <= max_w
+      best = cut
+      lo = mid + 1
+    else
+      if mid == 0
+        break
+      end
+      hi = mid - 1
+    end
+  end
+  if best == 0
+    return dots
+  end
+  text.slice(0, best).to_string + dots
+end
+
+def canvas_draw_text_ellipsized(c: Ptr[Canvas], x: I32, y: I32, max_w: I32, text: String, px_size: I32, bold: Bool, col: Color) -> Void
+  fitted = canvas_ellipsize(c, text, max_w, px_size, bold)
+  if fitted.len > 0
+    canvas_draw_text_px(c, x, y, fitted, px_size, bold, col)
+  end
+end
+
+def canvas_save_ppm(c: Ptr[Canvas], path: String) -> Bool
+  fd = hlg_open(path.cstr, 1 | 64 | 512, 420)
+  if fd < 0
+    return false
+  end
+  defer hlg_close(fd)
+
+  hdr = "P6\n#{c.width} #{c.height}\n255\n"
+  _ = hlg_write(fd, hdr.cstr, hdr.len)
+
+  y: I32 = 0
+  while y < c.height
+    row = Array[U8].new()
+    x: I32 = 0
+    while x < c.width
+      px = canvas_get_pixel(c, x, y)
+      row.push(((px >> 16) & 0xFF).to_u8)
+      row.push(((px >> 8) & 0xFF).to_u8)
+      row.push((px & 0xFF).to_u8)
+      x += 1
+    end
+    _ = hlg_write(fd, row.as_slice.ptr, row.len)
+    y += 1
+  end
+  true
+end

@@ -3,4 +3,11 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
-dub test --compiler=ldc2
+"$root/bin/build-shim"
+hlc test -I src \
+  build/mpris_shim.o \
+  build/desktop_shim.o \
+  build/audio_tap_shim.o \
+  build/image_shim.o \
+  -lgio-2.0 -lgobject-2.0 -lglib-2.0 -lpulse-simple -lpulse -lturbojpeg -lpng16 -lwebp -lm \
+  tests/ythc_test.hln

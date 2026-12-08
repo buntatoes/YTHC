@@ -1,0 +1,578 @@
+# Google OAuth2 device-code authentication, 0600 session storage, and token refresh.
+
+import "std/fs" as fs
+import "std/json" as json
+import "std/map" as map
+import "std/path" as path
+import "std/process" as process
+import "std/result" as result
+import "std/str" as str
+import "std/thread" as thread
+import "std/time" as time
+import "ythc/http"
+import "ythc/platform"
+
+extern "C" def ythc_file_mode(p: Ptr[U8]) -> I32 = "ythc_file_mode"
+
+const default_oauth_client_id: String = "861556708454-d6dlm3lh05idd8npek18k6be8ba3oc68.apps.googleusercontent.com"
+const default_oauth_client_secret: String = "SboVhoG9s0rNafixCSGGKXAT"
+
+const oauth_device_url: String = "https://oauth2.googleapis.com/device/code"
+const oauth_token_url: String = "https://oauth2.googleapis.com/token"
+const oauth_scope: String = "https://www.googleapis.com/auth/youtube"
+const oauth_grant: String = "urn:ietf:params:oauth:grant-type:device_code"
+
+@[repr(U32)]
+enum PollOutcome
+  pending = 0
+  slow_down = 1
+  success = 2
+end
+
+class ClientConfig
+  client_id: String
+  client_secret: String
+
+  def initialize(@client_id: String, @client_secret: String)
+  end
+end
+
+def default_client_config_path(base_dir: String = "") -> String
+  dir = base_dir
+  if dir.len == 0
+    dir = config_dir()
+  end
+  path.join(dir, "oauth-client.json")
+end
+
+def assert_file_private(file_path: String) -> Result[Bool, String]
+  if !fs.exists(file_path)
+    return Result[Bool, String].ok(true)
+  end
+  mode = ythc_file_mode(file_path.cstr)
+  if mode < 0
+    return Result[Bool, String].err("Unable to stat #{file_path}.")
+  end
+  # Reject group/other permissions (077 == 63)
+  if (mode & 63) != 0
+    return Result[Bool, String].err("Refusing to read #{file_path} because other users can access it (chmod 600).")
+  end
+  Result[Bool, String].ok(true)
+end
+
+def load_client_config(custom_path: String = "", base_dir: String = "") -> Result[ClientConfig, String]
+  target = custom_path
+  if target.len == 0
+    target = default_client_config_path(base_dir)
+  end
+  if !fs.exists(target)
+    return Result[ClientConfig, String].ok(ClientConfig.new(default_oauth_client_id, default_oauth_client_secret))
+  end
+
+  _ = assert_file_private(target)?
+  txt_opt = fs.read_file(target)
+  if txt_opt == nil
+    return Result[ClientConfig, String].err("Unable to read oauth-client.json.")
+  end
+  parsed_res = json.parse(txt_opt)
+  match parsed_res
+  when .err(_)
+    return Result[ClientConfig, String].err("oauth-client.json is not valid JSON.")
+  when .ok(data)
+    if json.as_obj(data) == nil
+      return Result[ClientConfig, String].err("oauth-client.json must be a JSON object.")
+    end
+    cid = str.trim(json.obj_get_str(data, "client_id") ?? "")
+    csec = str.trim(json.obj_get_str(data, "client_secret") ?? "")
+    if cid.len == 0 or csec.len == 0
+      return Result[ClientConfig, String].err("oauth-client.json needs a client_id and a client_secret.")
+    end
+    return Result[ClientConfig, String].ok(ClientConfig.new(cid, csec))
+  end
+  Result[ClientConfig, String].err("oauth-client.json is invalid.")
+end
+
+class TokenSnapshot
+  access_token: String
+  refresh_token: String
+  expires_at: I64
+  token_type: String
+
+  def initialize(
+    @access_token: String = "",
+    @refresh_token: String = "",
+    @expires_at: I64 = 0,
+    @token_type: String = "Bearer"
+  )
+  end
+end
+
+class SessionStore
+  file_path: String
+
+  def initialize(custom_path: String = "", base_dir: String = "")
+    if custom_path.len > 0
+      @file_path = custom_path
+    else
+      dir = base_dir
+      if dir.len == 0
+        dir = config_dir()
+      end
+      @file_path = path.join(dir, "session.json")
+    end
+  end
+
+  def load(out_snap: TokenSnapshot) -> Result[Bool, String]
+    if !fs.exists(@file_path)
+      return Result[Bool, String].ok(false)
+    end
+    _ = assert_file_private(@file_path)?
+    txt_opt = fs.read_file(@file_path)
+    if txt_opt == nil
+      return Result[Bool, String].err("Saved session.json could not be read.")
+    end
+    parsed = json.parse(txt_opt)
+    match parsed
+    when .err(_)
+      return Result[Bool, String].err("Saved session.json is corrupted.")
+    when .ok(data)
+      if json.as_obj(data) == nil
+        return Result[Bool, String].err("Saved session.json is invalid.")
+      end
+      out_snap.access_token = json.obj_get_str(data, "access_token") ?? ""
+      out_snap.refresh_token = json.obj_get_str(data, "refresh_token") ?? ""
+      out_snap.expires_at = json.obj_get_i64(data, "expires_at") ?? 0
+      tt = json.obj_get_str(data, "token_type") ?? ""
+      if tt.len > 0
+        out_snap.token_type = tt
+      else
+        out_snap.token_type = "Bearer"
+      end
+      return Result[Bool, String].ok(out_snap.refresh_token.len > 0)
+    end
+    Result[Bool, String].ok(false)
+  end
+
+  def save(snap: TokenSnapshot) -> Result[Bool, String]
+    dir = path.dirname(@file_path)
+    if dir.len > 0 and !fs.exists(dir)
+      _ = fs.mkdir_all(dir)
+    end
+    tt = snap.token_type
+    if tt.len == 0
+      tt = "Bearer"
+    end
+    fields = Array[JsonField].new()
+    fields.push(JsonField.new("access_token", json.j_str(snap.access_token)))
+    fields.push(JsonField.new("refresh_token", json.j_str(snap.refresh_token)))
+    fields.push(JsonField.new("expires_at", json.j_int(snap.expires_at)))
+    fields.push(JsonField.new("token_type", json.j_str(tt)))
+    payload = json.stringify(json.j_obj(fields)) + "\n"
+
+    tmp_path = "#{@file_path}.tmp"
+    if !fs.write_file(tmp_path, payload)
+      return Result[Bool, String].err("Failed to write session.json.")
+    end
+    # 0600 == 384
+    _ = fs.chmod(tmp_path, 384)
+    if !fs.rename(tmp_path, @file_path)
+      return Result[Bool, String].err("Failed to save session.json.")
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def clear() -> Void
+    if fs.exists(@file_path)
+      _ = fs.remove(@file_path)
+    end
+  end
+end
+
+class DevicePrompt
+  user_code: String
+  verification_url: String
+  device_code: String
+  expires_in: I64
+  interval: I64
+
+  def initialize(
+    @user_code: String,
+    @verification_url: String,
+    @device_code: String,
+    @expires_in: I64 = 1800,
+    @interval: I64 = 5
+  )
+  end
+end
+
+class PollResult
+  outcome: PollOutcome
+  token: TokenSnapshot
+
+  def initialize(@outcome: PollOutcome, @token: TokenSnapshot)
+  end
+end
+
+def is_valid_user_code(code: String) -> Bool
+  if code.len < 4 or code.len > 32
+    return false
+  end
+  i: Usize = 0
+  while i < code.len
+    c = code[i]
+    is_ok = (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '-'
+    if !is_ok
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def is_allowed_oauth_url(url: String) -> Bool
+  if !str.starts_with(url, "https://") or url.len < 9
+    return false
+  end
+  rest = url.slice(8, url.len).to_string
+  slash = str.index_of(rest, "/")
+  host = rest
+  if slash != nil
+    host = rest.slice(0, slash).to_string
+  end
+  q = str.index_of(host, "?")
+  if q != nil
+    host = host.slice(0, q).to_string
+  end
+  host == "www.google.com" or host == "accounts.google.com"
+end
+
+def build_verification_url(base_url: String, user_code: String) -> String
+  if !is_allowed_oauth_url(base_url) or !is_valid_user_code(user_code)
+    return ""
+  end
+  sep = "?"
+  if str.index_of(base_url, "?") != nil
+    sep = "&"
+  end
+  "#{base_url}#{sep}user_code=#{url_encode_component(user_code)}"
+end
+
+def safe_oauth_error(code: String) -> String
+  if code == "access_denied"
+    return "Google sign-in was cancelled."
+  elsif code == "expired_token"
+    return "That sign-in code expired. Try again."
+  elsif code == "invalid_grant"
+    return "The saved sign-in is no longer valid."
+  elsif code == "invalid_client"
+    return "Google rejected the sign-in client. Add oauth-client.json in the config folder."
+  elsif code == "unauthorized_client"
+    return "Google rejected the sign-in client."
+  end
+  "Google sign-in failed."
+end
+
+class TokenResult
+  ok: Bool
+  invalid_grant: Bool
+  err_msg: String
+  token: TokenSnapshot
+
+  def initialize(@ok: Bool, @invalid_grant: Bool, @err_msg: String, @token: TokenSnapshot)
+  end
+end
+
+class DeviceFlow
+  client: ClientConfig
+  http_post: Fn(String, String, StrMap) -> Result[HttpRes, String]
+  clock: Fn() -> I64
+
+  def initialize(
+    client: ClientConfig? = nil,
+    http_post: (Fn(String, String, StrMap) -> Result[HttpRes, String])? = nil,
+    clock: (Fn() -> I64)? = nil
+  )
+    if client != nil
+      @client = client
+    else
+      cfg_res = load_client_config()
+      match cfg_res
+      when .ok(c)
+        @client = c
+      when .err(_)
+        @client = ClientConfig.new(default_oauth_client_id, default_oauth_client_secret)
+      end
+    end
+    if http_post != nil
+      @http_post = http_post
+    else
+      @http_post = fn(u: String, b: String, h: StrMap) -> Result[HttpRes, String] do
+        default_http_post(u, b, h)
+      end
+    end
+    if clock != nil
+      @clock = clock
+    else
+      @clock = fn() -> I64 do
+        time.now_ms() / 1000
+      end
+    end
+  end
+
+  def post_form(url: String, fields: StrMap) -> Result[JsonValue, String]
+    hdrs = StrMap.new()
+    hdrs.set("Content-Type", "application/x-www-form-urlencoded")
+    hdrs.set("Accept", "application/json")
+    hp = @http_post
+    r = hp(url, encode_form(fields), hdrs)
+    match r
+    when .err(_)
+      return Result[JsonValue, String].err("Could not reach Google to sign in.")
+    when .ok(resp)
+      parsed = json.parse(resp.body)
+      match parsed
+      when .err(_)
+        return Result[JsonValue, String].err("Google sign-in failed.")
+      when .ok(jv)
+        if json.as_obj(jv) == nil
+          return Result[JsonValue, String].err("Google sign-in failed.")
+        end
+        err_code = json.obj_get_str(jv, "error") ?? ""
+        if (resp.status_code >= 200 and resp.status_code <= 299) or err_code.len > 0
+          return Result[JsonValue, String].ok(jv)
+        end
+        return Result[JsonValue, String].err("Google sign-in failed.")
+      end
+    end
+    Result[JsonValue, String].err("Google sign-in failed.")
+  end
+
+  def start() -> Result[DevicePrompt, String]
+    fields = StrMap.new()
+    fields.set("client_id", @client.client_id)
+    fields.set("scope", oauth_scope)
+    body = self.post_form(oauth_device_url, fields)?
+
+    user_code = json.obj_get_str(body, "user_code") ?? ""
+    raw_url = json.obj_get_str(body, "verification_url") ?? ""
+    url = build_verification_url(raw_url, user_code)
+    device_code = json.obj_get_str(body, "device_code") ?? ""
+    if url.len == 0 or device_code.len == 0
+      return Result[DevicePrompt, String].err("Google returned an unexpected sign-in page.")
+    end
+    expires_in = json.obj_get_i64(body, "expires_in") ?? 1800
+    interval = json.obj_get_i64(body, "interval") ?? 5
+    if interval < 5
+      interval = 5
+    end
+    Result[DevicePrompt, String].ok(DevicePrompt.new(user_code, url, device_code, expires_in, interval))
+  end
+
+  def token_from(body: JsonValue, fallback_refresh: String) -> TokenResult
+    err_code = json.obj_get_str(body, "error") ?? ""
+    if err_code.len > 0
+      msg = safe_oauth_error(err_code)
+      return TokenResult.new(false, err_code == "invalid_grant", msg, TokenSnapshot.new())
+    end
+    access = json.obj_get_str(body, "access_token") ?? ""
+    refresh = json.obj_get_str(body, "refresh_token") ?? ""
+    if refresh.len == 0
+      refresh = fallback_refresh
+    end
+    if access.len == 0 or refresh.len == 0
+      return TokenResult.new(false, false, "Google did not return a sign-in token.", TokenSnapshot.new())
+    end
+    tt = json.obj_get_str(body, "token_type") ?? ""
+    if tt.len == 0
+      tt = "Bearer"
+    end
+    expires_in = json.obj_get_i64(body, "expires_in") ?? 3600
+    clk = @clock
+    snap = TokenSnapshot.new(access, refresh, clk() + expires_in, tt)
+    TokenResult.new(true, false, "", snap)
+  end
+
+  def poll(prompt: DevicePrompt) -> Result[PollResult, String]
+    fields = StrMap.new()
+    fields.set("client_id", @client.client_id)
+    fields.set("client_secret", @client.client_secret)
+    fields.set("device_code", prompt.device_code)
+    fields.set("grant_type", oauth_grant)
+    body = self.post_form(oauth_token_url, fields)?
+
+    err_code = json.obj_get_str(body, "error") ?? ""
+    if err_code == "slow_down"
+      return Result[PollResult, String].ok(PollResult.new(PollOutcome.slow_down, TokenSnapshot.new()))
+    elsif err_code == "authorization_pending"
+      return Result[PollResult, String].ok(PollResult.new(PollOutcome.pending, TokenSnapshot.new()))
+    end
+    tr = self.token_from(body, "")
+    if !tr.ok
+      return Result[PollResult, String].err(tr.err_msg)
+    end
+    Result[PollResult, String].ok(PollResult.new(PollOutcome.success, tr.token))
+  end
+
+  def refresh(refresh_token: String) -> TokenResult
+    fields = StrMap.new()
+    fields.set("client_id", @client.client_id)
+    fields.set("client_secret", @client.client_secret)
+    fields.set("refresh_token", refresh_token)
+    fields.set("grant_type", "refresh_token")
+    r = self.post_form(oauth_token_url, fields)
+    match r
+    when .err(e)
+      return TokenResult.new(false, false, e, TokenSnapshot.new())
+    when .ok(body)
+      return self.token_from(body, refresh_token)
+    end
+    TokenResult.new(false, false, "Google sign-in failed.", TokenSnapshot.new())
+  end
+
+  def open_browser(url: String) -> Bool
+    if !is_allowed_oauth_url(url)
+      return false
+    end
+    args = Array[String].new()
+    args.push(url)
+    r = process.spawn_argv("xdg-open", args)
+    match r
+    when .ok(_)
+      return true
+    when .err(_)
+      return false
+    end
+    false
+  end
+end
+
+class AuthSession
+  store: SessionStore?
+  refresher: DeviceFlow?
+  clock: Fn() -> I64
+  token: TokenSnapshot
+  warning_msg: String
+  mtx: Mutex
+
+  def initialize(
+    store: SessionStore? = nil,
+    refresher: DeviceFlow? = nil,
+    clock: (Fn() -> I64)? = nil
+  )
+    @store = store
+    @refresher = refresher
+    if clock != nil
+      @clock = clock
+    else
+      @clock = fn() -> I64 do
+        time.now_ms() / 1000
+      end
+    end
+    @token = TokenSnapshot.new()
+    @warning_msg = ""
+    @mtx = Mutex.new()
+
+    st_opt = @store
+    if st_opt != nil
+      lr = st_opt.load(@token)
+      match lr
+      when .err(e)
+        @warning_msg = e
+      when .ok(_)
+        @warning_msg = ""
+      end
+    end
+  end
+
+  def warning() -> String
+    @mtx.lock()
+    w = @warning_msg
+    @mtx.unlock()
+    w
+  end
+
+  def signed_in() -> Bool
+    @mtx.lock()
+    ok = @token.refresh_token.len > 0
+    @mtx.unlock()
+    ok
+  end
+
+  def apply_locked(tok: TokenSnapshot) -> Void
+    @token.access_token = tok.access_token
+    if tok.refresh_token.len > 0
+      @token.refresh_token = tok.refresh_token
+    end
+    @token.expires_at = tok.expires_at
+    if tok.token_type.len > 0
+      @token.token_type = tok.token_type
+    end
+  end
+
+  def authorization_header() -> Result[String, String]
+    @mtx.lock()
+    if @token.refresh_token.len == 0
+      @mtx.unlock()
+      return Result[String, String].ok("")
+    end
+
+    clk = @clock
+    if @token.expires_at - clk() < 60
+      rf = @refresher
+      if rf == nil
+        @mtx.unlock()
+        return Result[String, String].err("The saved sign-in cannot be refreshed.")
+      end
+      tr = rf.refresh(@token.refresh_token)
+      if !tr.ok
+        if tr.invalid_grant
+          @token = TokenSnapshot.new()
+          st_opt = @store
+          if st_opt != nil
+            st_opt.clear()
+          end
+        end
+        @mtx.unlock()
+        return Result[String, String].err(tr.err_msg)
+      end
+      self.apply_locked(tr.token)
+      st_opt = @store
+      if st_opt != nil
+        _ = st_opt.save(@token)
+      end
+    end
+
+    if @token.access_token.len == 0
+      @mtx.unlock()
+      return Result[String, String].ok("")
+    end
+    tt = @token.token_type
+    if tt.len == 0
+      tt = "Bearer"
+    end
+    hdr = "#{tt} #{@token.access_token}"
+    @mtx.unlock()
+    Result[String, String].ok(hdr)
+  end
+
+  def store_token(tok: TokenSnapshot) -> Void
+    @mtx.lock()
+    self.apply_locked(tok)
+    @warning_msg = ""
+    st_opt = @store
+    if st_opt != nil
+      _ = st_opt.save(@token)
+    end
+    @mtx.unlock()
+  end
+
+  def clear() -> Void
+    @mtx.lock()
+    @token = TokenSnapshot.new()
+    st_opt = @store
+    if st_opt != nil
+      st_opt.clear()
+    end
+    @mtx.unlock()
+  end
+end

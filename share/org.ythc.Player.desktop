@@ -1,13 +1,13 @@
 [Desktop Entry]
 Type=Application
-Name=YTDC
+Name=YTHC
 GenericName=Music Player
-Comment=YouTube Music player
-Exec=ytdc
-Icon=ytdc
+Comment=YouTube Music player written in H
+Exec=ythc
+Icon=ythc
 Terminal=false
 Categories=Audio;Music;Player;AudioVideo;
-Keywords=YTDC;YouTube;Music;Player;
+Keywords=YTHC;YouTube;Music;Player;
 StartupNotify=true
-StartupWMClass=org.ytdc.Player
+StartupWMClass=org.ythc.Player
 DBusActivatable=false

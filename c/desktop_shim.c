@@ -2,9 +2,10 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
-typedef void (*YtdcThemeChangedCb)(void *userdata);
-typedef void (*YtdcPortalAppearanceCb)(int color_scheme, int has_accent, double r, double g, double b, void *userdata);
+typedef void (*YthcThemeChangedCb)(void *userdata);
+typedef void (*YthcPortalAppearanceCb)(int color_scheme, int has_accent, double r, double g, double b, void *userdata);
 
 typedef struct {
     GFileMonitor *current_monitor;
@@ -12,20 +13,20 @@ typedef struct {
     GDBusConnection *bus;
     guint portal_sub_id;
     guint debounce_id;
-    YtdcThemeChangedCb on_theme_changed;
-    YtdcPortalAppearanceCb on_portal_changed;
+    YthcThemeChangedCb on_theme_changed;
+    YthcPortalAppearanceCb on_portal_changed;
     void *userdata;
-} YtdcDesktopWatch;
+} YthcDesktopWatch;
 
 static gboolean emit_debounced_theme(gpointer user_data) {
-    YtdcDesktopWatch *w = (YtdcDesktopWatch *)user_data;
+    YthcDesktopWatch *w = (YthcDesktopWatch *)user_data;
     w->debounce_id = 0;
     if (w->on_theme_changed)
         w->on_theme_changed(w->userdata);
     return G_SOURCE_REMOVE;
 }
 
-static void schedule_theme_reload(YtdcDesktopWatch *w) {
+static void schedule_theme_reload(YthcDesktopWatch *w) {
     if (!w)
         return;
     if (w->debounce_id != 0)
@@ -48,15 +49,15 @@ static void on_file_changed(
         || event_type == G_FILE_MONITOR_EVENT_MOVED_IN
         || event_type == G_FILE_MONITOR_EVENT_ATTRIBUTE_CHANGED
         || event_type == G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT) {
-        schedule_theme_reload((YtdcDesktopWatch *)user_data);
+        schedule_theme_reload((YthcDesktopWatch *)user_data);
     }
 }
 
-static void read_portal_appearance(YtdcDesktopWatch *w) {
+static void read_portal_appearance(YthcDesktopWatch *w) {
     if (!w || !w->bus || !w->on_portal_changed)
         return;
 
-    int color_scheme = 0; // 0 = no pref, 1 = dark, 2 = light
+    int color_scheme = 0; /* 0 = no pref, 1 = dark, 2 = light */
     int has_accent = 0;
     double r = 0.0, g = 0.0, b = 0.0;
 
@@ -127,7 +128,7 @@ static void on_portal_setting_changed(
     (void)interface_name;
     (void)signal_name;
 
-    YtdcDesktopWatch *w = (YtdcDesktopWatch *)user_data;
+    YthcDesktopWatch *w = (YthcDesktopWatch *)user_data;
     if (!w || !parameters)
         return;
 
@@ -144,14 +145,14 @@ static void on_portal_setting_changed(
     }
 }
 
-YtdcDesktopWatch *ytdc_desktop_watch_new(
+YthcDesktopWatch *ythc_desktop_watch_new(
     const char *omarchy_current_dir,
     const char *omarchy_theme_dir,
-    YtdcThemeChangedCb on_theme_changed,
-    YtdcPortalAppearanceCb on_portal_changed,
+    YthcThemeChangedCb on_theme_changed,
+    YthcPortalAppearanceCb on_portal_changed,
     void *userdata
 ) {
-    YtdcDesktopWatch *w = g_new0(YtdcDesktopWatch, 1);
+    YthcDesktopWatch *w = g_new0(YthcDesktopWatch, 1);
     w->on_theme_changed = on_theme_changed;
     w->on_portal_changed = on_portal_changed;
     w->userdata = userdata;
@@ -192,7 +193,7 @@ YtdcDesktopWatch *ytdc_desktop_watch_new(
     return w;
 }
 
-void ytdc_desktop_watch_free(YtdcDesktopWatch *w) {
+void ythc_desktop_watch_free(YthcDesktopWatch *w) {
     if (!w)
         return;
     if (w->debounce_id != 0) {
@@ -218,4 +219,23 @@ void ytdc_desktop_watch_free(YtdcDesktopWatch *w) {
         w->bus = NULL;
     }
     g_free(w);
+}
+
+int ythc_dbus_pump(int max_iterations) {
+    int count = 0;
+    if (max_iterations <= 0)
+        max_iterations = 32;
+    while (count < max_iterations && g_main_context_iteration(NULL, FALSE)) {
+        count++;
+    }
+    return count;
+}
+
+int ythc_file_mode(const char *path) {
+    if (!path)
+        return -1;
+    struct stat st;
+    if (stat(path, &st) != 0)
+        return -1;
+    return (int)(st.st_mode & 0777);
 }

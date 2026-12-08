@@ -18,7 +18,7 @@ jobs:
         shell: bash
     steps:
       - name: Install dependencies
-        run: pacman -Syu --noconfirm --needed base-devel ldc dub pkgconf gtk4 glib2 curl dbus mpv yt-dlp
+        run: pacman -Syu --noconfirm --needed base-devel pkgconf glib2 libpulse libjpeg-turbo libpng libwebp freetype2 libx11 curl dbus mpv yt-dlp
 
       - uses: actions/checkout@v4
 

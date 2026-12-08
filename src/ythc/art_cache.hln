@@ -1,0 +1,244 @@
+# Thread-safe bounded thumbnail downloader, in-memory byte cache, and ARGB8888 bitmap decoder cache.
+
+import "std/map" as map
+import "std/result" as result
+import "std/str" as str
+import "std/thread" as thread
+import "ythc/http"
+
+extern "C" def ythc_decode_cover_argb(data: Ptr[U8], len: Usize, target_size: I32) -> Ptr[U32]? = "ythc_decode_cover_argb"
+extern "C" def ythc_free_pixels(px: Ptr[U32]?) -> Void = "ythc_free_pixels"
+
+const art_max_entries: Usize = 256
+const art_max_concurrent: I32 = 4
+
+def is_allowed_thumb_url(url: String) -> Bool
+  if !str.starts_with(url, "https://")
+    return false
+  end
+  rest = url.slice(8, url.len).to_string
+  slash = str.index_of(rest, "/")
+  host_raw = rest
+  if slash != nil
+    host_raw = rest.slice(0, slash).to_string
+  end
+  host = str.to_lower(host_raw)
+  host == "i.ytimg.com" \
+    or host == "music.youtube.com" \
+    or str.ends_with(host, ".ytimg.com") \
+    or str.ends_with(host, ".googleusercontent.com") \
+    or str.ends_with(host, ".ggpht.com")
+end
+
+class ArtBitmap
+  size: I32
+  pixels: Ptr[U32]
+
+  def initialize(@size: I32, @pixels: Ptr[U32])
+  end
+end
+
+class ArtCache
+  http_get: Fn(String) -> Result[HttpBytesRes, String]
+  mtx: Mutex
+  slot_mtx: Mutex
+  slot_cv: CondVar
+  active_slots: I32
+  cache: StrKeyMap[Array[U8]]
+  order: Array[String]
+  in_flight: StrKeyMap[Array[Fn(String, Array[U8]) -> Void]]
+  bmp_cache: StrKeyMap[ArtBitmap]
+  bmp_order: Array[String]
+
+  def initialize(http_get: (Fn(String) -> Result[HttpBytesRes, String])? = nil)
+    if http_get != nil
+      @http_get = http_get
+    else
+      @http_get = fn(u: String) -> Result[HttpBytesRes, String] do
+        default_http_get(u)
+      end
+    end
+    @mtx = Mutex.new()
+    @slot_mtx = Mutex.new()
+    @slot_cv = CondVar.new()
+    @active_slots = 0
+    @cache = StrKeyMap[Array[U8]].new()
+    @order = Array[String].new()
+    @in_flight = StrKeyMap[Array[Fn(String, Array[U8]) -> Void]].new()
+    @bmp_cache = StrKeyMap[ArtBitmap].new()
+    @bmp_order = Array[String].new()
+  end
+
+  def get_cached(url: String) -> Array[U8]?
+    @mtx.lock()
+    v = @cache.get(url)
+    @mtx.unlock()
+    v
+  end
+
+  def insert_locked(url: String, data: Array[U8]) -> Void
+    if !@cache.has(url)
+      if @order.len >= art_max_entries
+        oldest = @order[0]
+        next_order = Array[String].new()
+        oi: Usize = 1
+        while oi < @order.len
+          next_order.push(@order[oi])
+          oi += 1
+        end
+        @order = next_order
+        _ = @cache.remove(oldest)
+      end
+      @order.push(url)
+    end
+    @cache.set(url, data)
+  end
+
+  def acquire_slot() -> Void
+    @slot_mtx.lock()
+    while @active_slots >= art_max_concurrent
+      @slot_cv.wait(@slot_mtx)
+    end
+    @active_slots += 1
+    @slot_mtx.unlock()
+  end
+
+  def release_slot() -> Void
+    @slot_mtx.lock()
+    if @active_slots > 0
+      @active_slots -= 1
+    end
+    @slot_cv.signal()
+    @slot_mtx.unlock()
+  end
+
+  def fetch_async(url: String, on_ready: Fn(String, Array[U8]) -> Void) -> Void
+    if !is_allowed_thumb_url(url)
+      return
+    end
+    cached = self.get_cached(url)
+    if cached != nil
+      on_ready(url, cached)
+      return
+    end
+
+    should_start = false
+    @mtx.lock()
+    c2 = @cache.get(url)
+    if c2 != nil
+      cached = c2
+      should_start = false
+    else
+      waiters = @in_flight.get(url)
+      if waiters != nil
+        waiters.push(on_ready)
+        @mtx.unlock()
+        return
+      else
+        ws = Array[Fn(String, Array[U8]) -> Void].new()
+        ws.push(on_ready)
+        @in_flight.set(url, ws)
+        should_start = true
+      end
+    end
+    @mtx.unlock()
+
+    if !should_start
+      if cached != nil and cached.len > 0
+        on_ready(url, cached)
+      end
+      return
+    end
+
+    self_ref = self
+    _ = thread.spawn(fn() do
+      self_ref.acquire_slot()
+      data = Array[U8].new()
+      r = self_ref.http_get(url)
+      match r
+      when .ok(resp)
+        if resp.status_code >= 200 and resp.status_code <= 299 and resp.bytes.len > 0
+          data = resp.bytes
+        end
+      when .err(_)
+        data = Array[U8].new()
+      end
+      self_ref.release_slot()
+
+      cbs = Array[Fn(String, Array[U8]) -> Void].new()
+      self_ref.mtx.lock()
+      w_opt = self_ref.in_flight.get(url)
+      if w_opt != nil
+        cbs = w_opt
+        _ = self_ref.in_flight.remove(url)
+      end
+      if data.len > 0
+        self_ref.insert_locked(url, data)
+      end
+      self_ref.mtx.unlock()
+
+      if data.len > 0
+        ci: Usize = 0
+        while ci < cbs.len
+          cb = cbs[ci]
+          cb(url, data)
+          ci += 1
+        end
+      end
+    end)
+  end
+
+  def get_or_decode_bitmap(url: String, target_size: I32) -> ArtBitmap?
+    if url.len == 0 or target_size <= 0
+      return nil
+    end
+    key = "#{url}##{target_size}"
+    existing = @bmp_cache.get(key)
+    if existing != nil
+      return existing
+    end
+    raw_opt = self.get_cached(url)
+    if raw_opt == nil
+      return nil
+    end
+    if raw_opt.len == 0
+      return nil
+    end
+    px_opt = ythc_decode_cover_argb(raw_opt.as_slice.ptr, raw_opt.len, target_size)
+    if px_opt == nil
+      return nil
+    end
+    bmp = ArtBitmap.new(target_size, px_opt)
+    if @bmp_order.len >= art_max_entries
+      oldest = @bmp_order[0]
+      next_ord = Array[String].new()
+      i: Usize = 1
+      while i < @bmp_order.len
+        next_ord.push(@bmp_order[i])
+        i += 1
+      end
+      @bmp_order = next_ord
+      old_bmp = @bmp_cache.get(oldest)
+      if old_bmp != nil
+        ythc_free_pixels(old_bmp.pixels)
+      end
+      _ = @bmp_cache.remove(oldest)
+    end
+    @bmp_order.push(key)
+    @bmp_cache.set(key, bmp)
+    bmp
+  end
+
+  def clear_bitmaps() -> Void
+    i: Usize = 0
+    while i < @bmp_order.len
+      b = @bmp_cache.get(@bmp_order[i])
+      if b != nil
+        ythc_free_pixels(b.pixels)
+      end
+      i += 1
+    end
+    @bmp_cache = StrKeyMap[ArtBitmap].new()
+    @bmp_order = Array[String].new()
+  end
+end

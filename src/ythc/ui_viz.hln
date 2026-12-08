@@ -1,0 +1,137 @@
+# Real-time audio visualizer stage renderer:
+# 24-band reactive spectrum bars + dual glowing oscilloscope plasma ribbons.
+
+import "std/math" as math
+import "gfx/color"
+import "gfx/canvas"
+import "ythc/visualizer" as visualizer
+
+def render_visualizer_stage(c: Ptr[Canvas], bounds: Rect, th: Theme, snap: VizSnapshot, expanded: Bool) -> Void
+  if bounds.w <= 16 or bounds.h <= 16
+    return
+  end
+
+  rad = th.corner_radius
+  if rad < 8
+    rad = 8
+  end
+  canvas_fill_shadow(c, bounds, rad, 8, 3, th.shadow)
+  stage_top = color_lerp(th.viz_bg, th.panel_header_bg, 0.25.to_f32)
+  canvas_fill_rounded_gradient(c, bounds, rad, stage_top, th.viz_bg, false, 1, th.panel_border, th.panel_highlight)
+
+  inner = Rect.new(bounds.x + 2, bounds.y + 2, bounds.w - 4, bounds.h - 4)
+  canvas_push_clip(c, inner)
+
+  mid_y = inner.y.to_f32 + inner.h.to_f32 * 0.5.to_f32
+  amp = inner.h.to_f32 * 0.40.to_f32
+
+  # Subtle RMS-reactive ambient glow band around the center horizon
+  glow_alpha = ((0.04 + snap.rms * 0.11) * 255.0).to_u8
+  glow_h = (inner.h * 46) / 100
+  canvas_fill_rect(c, Rect.new(inner.x, (mid_y.to_i32) - glow_h / 2, inner.w, glow_h), color_with_alpha(th.accent, glow_alpha))
+
+  # Faint center horizon guide line
+  canvas_fill_rect(c, Rect.new(inner.x, mid_y.to_i32, inner.w, 1), color_with_alpha(th.accent, 34))
+
+  # 24 reactive rounded spectrum bars rising cleanly from the bottom edge
+  bar_count: I32 = visualizer.viz_bar_count.to_i32
+  side_pad: I32 = 16
+  usable_w = inner.w - side_pad * 2
+  if usable_w > bar_count * 4
+    slot_w = usable_w / bar_count
+    bar_w = (slot_w * 58) / 100
+    if bar_w < 3
+      bar_w = 3
+    end
+    bar_max_h = (inner.h * 52) / 100
+    if expanded
+      bar_max_h = (inner.h * 60) / 100
+    end
+    bi: I32 = 0
+    while bi < bar_count
+      v = snap.bars[bi.to_usize]
+      bh = (v * bar_max_h.to_f32).to_i32
+      if bh < 3
+        bh = 3
+      end
+      bx = inner.x + side_pad + bi * slot_w + (slot_w - bar_w) / 2
+      by = inner.y + inner.h - bh - 6
+      t_bar = bi.to_f32 / (bar_count - 1).to_f32
+      b_col = color_lerp(th.accent, th.accent_end, t_bar)
+      b_alpha = (46.0.to_f32 + v * 120.0.to_f32).to_u8
+      canvas_fill_rounded_rect(c, Rect.new(bx, by, bar_w, bh), 2, color_with_alpha(b_col, b_alpha), 0, b_col)
+      bi += 1
+    end
+  end
+
+  # Compute primary and secondary harmonic plasma ribbon points
+  pts_p = StaticArray[F32, 96].zero()
+  pts_h = StaticArray[F32, 96].zero()
+  i: Usize = 0
+  while i < visualizer.viz_wave_points
+    t = i.to_f64 / (visualizer.viz_wave_points - 1).to_f64
+    edge = math.sin(visualizer.viz_pi * t)
+    idle_breath = math.sin(snap.phase + t * 8.0) * 0.045 * edge
+    ripple = math.sin(snap.phase * 1.45 - t * 11.0) * (0.04 + snap.rms * 0.07) * edge
+    p_val = snap.points[i].to_f64
+    pts_p[i] = mid_y - ((p_val + idle_breath) * amp.to_f64).to_f32
+    pts_h[i] = mid_y + ((p_val * 0.58 + ripple) * amp.to_f64).to_f32
+    i += 1
+  end
+
+  step_x = inner.w.to_f32 / (visualizer.viz_wave_points - 1).to_f32
+  x_base = inner.x.to_f32
+
+  # Secondary harmonic plasma ribbon (outer glow + crisp core)
+  a_h_glow = ((0.14 + snap.rms * 0.10) * 255.0).to_u8
+  a_h_core = ((0.44 + snap.rms * 0.22) * 255.0).to_u8
+  h_glow_col = color_with_alpha(th.accent_end, a_h_glow)
+  h_core_col = color_with_alpha(th.accent_end, a_h_core)
+
+  si: Usize = 0
+  while si + 1 < visualizer.viz_wave_points
+    x0 = x_base + si.to_f32 * step_x
+    x1 = x_base + (si + 1).to_f32 * step_x
+    canvas_draw_line_aaf(c, x0, pts_h[si], x1, pts_h[si + 1], 5.5.to_f32, h_glow_col)
+    si += 1
+  end
+  si = 0
+  while si + 1 < visualizer.viz_wave_points
+    x0 = x_base + si.to_f32 * step_x
+    x1 = x_base + (si + 1).to_f32 * step_x
+    canvas_draw_line_aaf(c, x0, pts_h[si], x1, pts_h[si + 1], 1.8.to_f32, h_core_col)
+    si += 1
+  end
+
+  # Primary oscilloscope ribbon (outer aura, mid glow, bright incandescent core)
+  a_p_aura = ((0.12 + snap.rms * 0.12) * 255.0).to_u8
+  a_p_mid = ((0.36 + snap.rms * 0.22) * 255.0).to_u8
+  p_aura_col = color_with_alpha(th.accent, a_p_aura)
+  p_mid_col = color_with_alpha(th.accent, a_p_mid)
+  core_col = color_lerp(th.accent, rgb(255, 255, 255), 0.65.to_f32)
+  p_core_col = color_with_alpha(core_col, 235)
+
+  si = 0
+  while si + 1 < visualizer.viz_wave_points
+    x0 = x_base + si.to_f32 * step_x
+    x1 = x_base + (si + 1).to_f32 * step_x
+    canvas_draw_line_aaf(c, x0, pts_p[si], x1, pts_p[si + 1], 8.5.to_f32, p_aura_col)
+    si += 1
+  end
+  si = 0
+  while si + 1 < visualizer.viz_wave_points
+    x0 = x_base + si.to_f32 * step_x
+    x1 = x_base + (si + 1).to_f32 * step_x
+    canvas_draw_line_aaf(c, x0, pts_p[si], x1, pts_p[si + 1], 3.8.to_f32, p_mid_col)
+    si += 1
+  end
+  si = 0
+  while si + 1 < visualizer.viz_wave_points
+    x0 = x_base + si.to_f32 * step_x
+    x1 = x_base + (si + 1).to_f32 * step_x
+    canvas_draw_line_aaf(c, x0, pts_p[si], x1, pts_p[si + 1], 1.7.to_f32, p_core_col)
+    si += 1
+  end
+
+  canvas_pop_clip(c)
+end

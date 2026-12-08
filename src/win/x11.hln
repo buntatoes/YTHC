@@ -1,0 +1,535 @@
+# Low-level @[nogc] X11 / XWayland client loaded dynamically via libX11.so.6.
+# Supports 32-bit TrueColor ARGB8888 XPutImage presentation, live resize,
+# WM_DELETE_WINDOW, pointer/scroll input, XLookupString keyboard input, and
+# standard X11 cursor shapes.
+
+import "events"
+
+extern "C" def x11_dlopen(filename: Ptr[U8]?, flags: I32) -> Ptr[U8]? = "dlopen"
+extern "C" def x11_dlsym(handle: Ptr[U8], symbol: Ptr[U8]) -> Ptr[U8]? = "dlsym"
+extern "C" def x11_dlclose(handle: Ptr[U8]) -> I32 = "dlclose"
+extern "C" def x11_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def x11_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def x11_getenv(name: Ptr[U8]) -> Ptr[U8]? = "getenv"
+extern "C" def x11_poll(fds: Ptr[X11Pollfd], nfds: Usize, timeout_ms: I32) -> I32 = "poll"
+
+const x11_rtld_lazy: I32 = 1
+const x11_zpixmap: I32 = 2
+const x11_pollin: I16 = 1
+
+const x11_ev_key_press: I32 = 2
+const x11_ev_key_release: I32 = 3
+const x11_ev_button_press: I32 = 4
+const x11_ev_button_release: I32 = 5
+const x11_ev_motion_notify: I32 = 6
+const x11_ev_expose: I32 = 12
+const x11_ev_configure_notify: I32 = 22
+const x11_ev_client_message: I32 = 33
+const x11_event_mask: I64 = 0x1 | 0x2 | 0x4 | 0x8 | 0x40 | 0x8000 | 0x20000
+
+@[repr(C)]
+struct X11Pollfd
+  fd: I32
+  events: I16
+  revents: I16
+end
+
+struct X11Window
+  connected: Bool
+  closed: Bool
+  needs_redraw: Bool
+  dl_handle: Ptr[U8]?
+  display: Ptr[U8]?
+  visual: Ptr[U8]?
+  gc: Ptr[U8]?
+  ximage: Ptr[U8]?
+  pixels: Ptr[U8]?
+  win_id: U64
+  wm_delete_atom: U64
+  depth: I32
+  conn_fd: I32
+  width: I32
+  height: I32
+  current_cursor: CursorShape
+  active_xcursor: U64
+
+  fn_open_display: Ptr[U8]?
+  fn_close_display: Ptr[U8]?
+  fn_default_screen: Ptr[U8]?
+  fn_root_window: Ptr[U8]?
+  fn_default_visual: Ptr[U8]?
+  fn_default_depth: Ptr[U8]?
+  fn_create_simple_window: Ptr[U8]?
+  fn_destroy_window: Ptr[U8]?
+  fn_store_name: Ptr[U8]?
+  fn_intern_atom: Ptr[U8]?
+  fn_set_wm_protocols: Ptr[U8]?
+  fn_select_input: Ptr[U8]?
+  fn_map_window: Ptr[U8]?
+  fn_create_gc: Ptr[U8]?
+  fn_free_gc: Ptr[U8]?
+  fn_create_image: Ptr[U8]?
+  fn_destroy_image: Ptr[U8]?
+  fn_put_image: Ptr[U8]?
+  fn_flush: Ptr[U8]?
+  fn_conn_number: Ptr[U8]?
+  fn_pending: Ptr[U8]?
+  fn_next_event: Ptr[U8]?
+  fn_lookup_string: Ptr[U8]?
+  fn_create_font_cursor: Ptr[U8]?
+  fn_define_cursor: Ptr[U8]?
+  fn_free_cursor: Ptr[U8]?
+  fn_xfree: Ptr[U8]?
+
+  input: WinInput
+end
+
+@[nogc]
+def x11_window_empty() -> X11Window
+  w = X11Window.zero()
+  w.conn_fd = -1
+  w
+end
+
+@[nogc]
+def x11_read_i32(buf: Ptr[U8], off: Usize) -> I32
+  p = bitcast[Ptr[I32]](&buf[off])
+  p.*
+end
+
+@[nogc]
+def x11_read_u32(buf: Ptr[U8], off: Usize) -> U32
+  p = bitcast[Ptr[U32]](&buf[off])
+  p.*
+end
+
+@[nogc]
+def x11_read_u64(buf: Ptr[U8], off: Usize) -> U64
+  p = bitcast[Ptr[U64]](&buf[off])
+  p.*
+end
+
+@[nogc]
+def x11_destroy_buffer(w: Ptr[X11Window]) -> Void
+  img_opt = w.ximage
+  if img_opt != nil
+    img: Ptr[U8] = img_opt
+    di_opt = w.fn_destroy_image
+    if di_opt != nil
+      cb = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](di_opt)
+      _ = cb(img)
+      w.ximage = nil
+      w.pixels = nil
+    else
+      xf_opt = w.fn_xfree
+      if xf_opt != nil
+        xf = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](xf_opt)
+        _ = xf(img)
+      end
+      w.ximage = nil
+      if w.pixels != nil
+        x11_free(w.pixels)
+        w.pixels = nil
+      end
+    end
+  elsif w.pixels != nil
+    x11_free(w.pixels)
+    w.pixels = nil
+  end
+end
+
+@[nogc]
+def x11_recreate_buffer(w: Ptr[X11Window], width: I32, height: I32) -> Bool
+  if width <= 0 or height <= 0
+    return false
+  end
+  dpy_opt = w.display
+  vis_opt = w.visual
+  ci_opt = w.fn_create_image
+  if dpy_opt == nil or vis_opt == nil or ci_opt == nil
+    return false
+  end
+  x11_destroy_buffer(w)
+
+  raw_opt = x11_calloc((width.to_usize) * (height.to_usize), 4)
+  if raw_opt == nil
+    return false
+  end
+  raw: Ptr[U8] = raw_opt
+  dpy: Ptr[U8] = dpy_opt
+  vis: Ptr[U8] = vis_opt
+  create_img = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], U32, I32, I32, Ptr[U8], U32, U32, I32, I32) -> Ptr[U8]?](ci_opt)
+  img_opt = create_img(dpy, vis, w.depth.to_u32, x11_zpixmap, 0, raw, width.to_u32, height.to_u32, 32, 0)
+  if img_opt == nil
+    x11_free(raw_opt)
+    return false
+  end
+  w.pixels = raw_opt
+  w.ximage = img_opt
+  w.width = width
+  w.height = height
+  true
+end
+
+@[nogc]
+def x11_set_cursor(w: Ptr[X11Window], shape: CursorShape) -> Void
+  if !w.connected or shape == w.current_cursor
+    return
+  end
+  dpy_opt = w.display
+  cc_opt = w.fn_create_font_cursor
+  dc_opt = w.fn_define_cursor
+  fc_opt = w.fn_free_cursor
+  if dpy_opt == nil or cc_opt == nil or dc_opt == nil
+    return
+  end
+  dpy: Ptr[U8] = dpy_opt
+  create_cur = bitcast[@[nogc] Fn(Ptr[U8], U32) -> U64](cc_opt)
+  define_cur = bitcast[@[nogc] Fn(Ptr[U8], U64, U64) -> I32](dc_opt)
+  new_cur = create_cur(dpy, win_cursor_x11_glyph(shape))
+  if new_cur != 0
+    _ = define_cur(dpy, w.win_id, new_cur)
+    if w.active_xcursor != 0 and fc_opt != nil
+      free_cur = bitcast[@[nogc] Fn(Ptr[U8], U64) -> I32](fc_opt)
+      _ = free_cur(dpy, w.active_xcursor)
+    end
+    w.active_xcursor = new_cur
+    w.current_cursor = shape
+  end
+end
+
+@[nogc]
+def x11_window_open(w: Ptr[X11Window], title: Ptr[U8], width: I32, height: I32) -> Bool
+  w.* = x11_window_empty()
+  disp_env = x11_getenv("DISPLAY")
+  if disp_env == nil
+    return false
+  end
+  disp_c: Ptr[U8] = disp_env
+  if disp_c[0] == 0
+    return false
+  end
+
+  dl_opt = x11_dlopen("libX11.so.6", x11_rtld_lazy)
+  if dl_opt == nil
+    return false
+  end
+  dl: Ptr[U8] = dl_opt
+  w.dl_handle = dl
+
+  w.fn_open_display = x11_dlsym(dl, "XOpenDisplay")
+  w.fn_close_display = x11_dlsym(dl, "XCloseDisplay")
+  w.fn_default_screen = x11_dlsym(dl, "XDefaultScreen")
+  w.fn_root_window = x11_dlsym(dl, "XRootWindow")
+  w.fn_default_visual = x11_dlsym(dl, "XDefaultVisual")
+  w.fn_default_depth = x11_dlsym(dl, "XDefaultDepth")
+  w.fn_create_simple_window = x11_dlsym(dl, "XCreateSimpleWindow")
+  w.fn_destroy_window = x11_dlsym(dl, "XDestroyWindow")
+  w.fn_store_name = x11_dlsym(dl, "XStoreName")
+  w.fn_intern_atom = x11_dlsym(dl, "XInternAtom")
+  w.fn_set_wm_protocols = x11_dlsym(dl, "XSetWMProtocols")
+  w.fn_select_input = x11_dlsym(dl, "XSelectInput")
+  w.fn_map_window = x11_dlsym(dl, "XMapWindow")
+  w.fn_create_gc = x11_dlsym(dl, "XCreateGC")
+  w.fn_free_gc = x11_dlsym(dl, "XFreeGC")
+  w.fn_create_image = x11_dlsym(dl, "XCreateImage")
+  w.fn_destroy_image = x11_dlsym(dl, "XDestroyImage")
+  w.fn_put_image = x11_dlsym(dl, "XPutImage")
+  w.fn_flush = x11_dlsym(dl, "XFlush")
+  w.fn_conn_number = x11_dlsym(dl, "XConnectionNumber")
+  w.fn_pending = x11_dlsym(dl, "XPending")
+  w.fn_next_event = x11_dlsym(dl, "XNextEvent")
+  w.fn_lookup_string = x11_dlsym(dl, "XLookupString")
+  w.fn_create_font_cursor = x11_dlsym(dl, "XCreateFontCursor")
+  w.fn_define_cursor = x11_dlsym(dl, "XDefineCursor")
+  w.fn_free_cursor = x11_dlsym(dl, "XFreeCursor")
+  w.fn_xfree = x11_dlsym(dl, "XFree")
+
+  if w.fn_open_display == nil or w.fn_close_display == nil or w.fn_default_screen == nil or \
+     w.fn_root_window == nil or w.fn_default_visual == nil or w.fn_default_depth == nil or \
+     w.fn_create_simple_window == nil or w.fn_select_input == nil or w.fn_map_window == nil or \
+     w.fn_create_gc == nil or w.fn_create_image == nil or w.fn_put_image == nil or \
+     w.fn_flush == nil or w.fn_pending == nil or w.fn_next_event == nil
+    _ = x11_dlclose(dl)
+    w.dl_handle = nil
+    return false
+  end
+
+  open_dpy = bitcast[@[nogc] Fn(Ptr[U8]?) -> Ptr[U8]?](w.fn_open_display)
+  dpy_opt = open_dpy(nil)
+  if dpy_opt == nil
+    _ = x11_dlclose(dl)
+    w.dl_handle = nil
+    return false
+  end
+  dpy: Ptr[U8] = dpy_opt
+  w.display = dpy
+
+  def_scr = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](w.fn_default_screen)
+  root_win = bitcast[@[nogc] Fn(Ptr[U8], I32) -> U64](w.fn_root_window)
+  def_vis = bitcast[@[nogc] Fn(Ptr[U8], I32) -> Ptr[U8]?](w.fn_default_visual)
+  def_dep = bitcast[@[nogc] Fn(Ptr[U8], I32) -> I32](w.fn_default_depth)
+  create_win = bitcast[@[nogc] Fn(Ptr[U8], U64, I32, I32, U32, U32, U32, U64, U64) -> U64](w.fn_create_simple_window)
+  sel_inp = bitcast[@[nogc] Fn(Ptr[U8], U64, I64) -> I32](w.fn_select_input)
+  map_win = bitcast[@[nogc] Fn(Ptr[U8], U64) -> I32](w.fn_map_window)
+  create_gc = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, Ptr[U8]?) -> Ptr[U8]?](w.fn_create_gc)
+  flush = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](w.fn_flush)
+
+  scr = def_scr(dpy)
+  root = root_win(dpy, scr)
+  w.visual = def_vis(dpy, scr)
+  w.depth = def_dep(dpy, scr)
+  if w.visual == nil or w.depth < 24
+    x11_window_close(w)
+    return false
+  end
+
+  wid = create_win(dpy, root, 0, 0, width.to_u32, height.to_u32, 0, 0, 0x0B0F17)
+  if wid == 0
+    x11_window_close(w)
+    return false
+  end
+  w.win_id = wid
+
+  sn_opt = w.fn_store_name
+  if sn_opt != nil
+    store_name = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]) -> I32](sn_opt)
+    _ = store_name(dpy, wid, title)
+  end
+
+  ia_opt = w.fn_intern_atom
+  wp_opt = w.fn_set_wm_protocols
+  if ia_opt != nil and wp_opt != nil
+    intern = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], I32) -> U64](ia_opt)
+    set_proto = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U64], I32) -> I32](wp_opt)
+    atom = intern(dpy, "WM_DELETE_WINDOW", 0)
+    w.wm_delete_atom = atom
+    _ = set_proto(dpy, wid, &atom, 1)
+  end
+
+  _ = sel_inp(dpy, wid, x11_event_mask)
+  gc_opt = create_gc(dpy, wid, 0, nil)
+  if gc_opt == nil
+    x11_window_close(w)
+    return false
+  end
+  w.gc = gc_opt
+
+  cn_opt = w.fn_conn_number
+  if cn_opt != nil
+    conn_fn = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](cn_opt)
+    w.conn_fd = conn_fn(dpy)
+  end
+
+  if !x11_recreate_buffer(w, width, height)
+    x11_window_close(w)
+    return false
+  end
+
+  _ = map_win(dpy, wid)
+  _ = flush(dpy)
+  w.connected = true
+  w.needs_redraw = true
+  true
+end
+
+@[nogc]
+def x11_window_pixel_buffer(w: Ptr[X11Window]) -> WinPixelBuffer
+  p_opt = w.pixels
+  if p_opt == nil
+    return WinPixelBuffer.new(nil, 0, 0, 120)
+  end
+  WinPixelBuffer.new(bitcast[Ptr[U32]](p_opt), w.width, w.height, 120)
+end
+
+@[nogc]
+def x11_window_present(w: Ptr[X11Window]) -> Bool
+  if !w.connected
+    return false
+  end
+  dpy_opt = w.display
+  gc_opt = w.gc
+  img_opt = w.ximage
+  pi_opt = w.fn_put_image
+  fl_opt = w.fn_flush
+  if dpy_opt == nil or gc_opt == nil or img_opt == nil or pi_opt == nil or fl_opt == nil
+    return false
+  end
+  dpy: Ptr[U8] = dpy_opt
+  gc: Ptr[U8] = gc_opt
+  img: Ptr[U8] = img_opt
+  put_img = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8], Ptr[U8], I32, I32, I32, I32, U32, U32) -> I32](pi_opt)
+  flush = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](fl_opt)
+  _ = put_img(dpy, w.win_id, gc, img, 0, 0, 0, 0, w.width.to_u32, w.height.to_u32)
+  _ = flush(dpy)
+  w.needs_redraw = false
+  true
+end
+
+@[nogc]
+def x11_begin_frame_input(w: Ptr[X11Window]) -> Void
+  win_input_clear_edges(&w.input)
+end
+
+@[nogc]
+def x11_pump_events(w: Ptr[X11Window], timeout_ms: I32) -> Bool
+  if !w.connected
+    return false
+  end
+  dpy_opt = w.display
+  pend_opt = w.fn_pending
+  next_opt = w.fn_next_event
+  if dpy_opt == nil or pend_opt == nil or next_opt == nil
+    return false
+  end
+  dpy: Ptr[U8] = dpy_opt
+  pending = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](pend_opt)
+  next_ev = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]) -> I32](next_opt)
+
+  if pending(dpy) == 0 and w.conn_fd >= 0 and timeout_ms > 0
+    pfd = X11Pollfd.new(w.conn_fd, x11_pollin, 0)
+    _ = x11_poll(&pfd, 1, timeout_ms)
+  end
+
+  ev = StaticArray[U8, 192].zero()
+  while pending(dpy) > 0
+    _ = next_ev(dpy, &ev[0])
+    etype = x11_read_i32(&ev[0], 0)
+    if etype == x11_ev_motion_notify
+      w.input.mouse_x = x11_read_i32(&ev[0], 64)
+      w.input.mouse_y = x11_read_i32(&ev[0], 68)
+      w.needs_redraw = true
+    elsif etype == x11_ev_button_press
+      w.input.mouse_x = x11_read_i32(&ev[0], 64)
+      w.input.mouse_y = x11_read_i32(&ev[0], 68)
+      btn = x11_read_u32(&ev[0], 84)
+      if btn == 1
+        w.input.mouse_down = true
+        w.input.mouse_pressed = true
+      elsif btn == 4
+        w.input.scroll_y = w.input.scroll_y - 1
+      elsif btn == 5
+        w.input.scroll_y = w.input.scroll_y + 1
+      end
+      w.needs_redraw = true
+    elsif etype == x11_ev_button_release
+      w.input.mouse_x = x11_read_i32(&ev[0], 64)
+      w.input.mouse_y = x11_read_i32(&ev[0], 68)
+      btn = x11_read_u32(&ev[0], 84)
+      if btn == 1
+        w.input.mouse_down = false
+        w.input.mouse_released = true
+      end
+      w.needs_redraw = true
+    elsif etype == x11_ev_key_press
+      xstate = x11_read_u32(&ev[0], 80)
+      ctrl_held = (xstate & 4) != 0
+      shift_held = (xstate & 1) != 0
+      w.input.ctrl_down = ctrl_held
+      w.input.shift_down = shift_held
+      ls_opt = w.fn_lookup_string
+      if ls_opt != nil
+        lookup = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], I32, Ptr[U64]?, Ptr[U8]?) -> I32](ls_opt)
+        kbuf = StaticArray[U8, 16].zero()
+        ksym: U64 = 0
+        kn = lookup(&ev[0], &kbuf[0], 16, &ksym, nil)
+        if ksym == 0xFF1B
+          w.input.escape_pressed = true
+        elsif ksym == 0xFF08
+          w.input.backspace_count = w.input.backspace_count + 1
+        elsif ksym == 0xFF09
+          w.input.tab_pressed = true
+        elsif ksym == 0xFF0D
+          w.input.enter_pressed = true
+        elsif ksym == 0xFFBE
+          w.input.f1_pressed = true
+        elsif ksym == 0xFF52
+          w.input.up_pressed = true
+        elsif ksym == 0xFF54
+          w.input.down_pressed = true
+        elsif ksym == 0xFF51
+          w.input.left_pressed = true
+        elsif ksym == 0xFF53
+          w.input.right_pressed = true
+        elsif ksym >= 32 and ksym <= 126
+          ch = ksym.to_u8
+          win_input_push_key(&w.input, ch, ctrl_held, shift_held)
+          if !ctrl_held
+            win_input_push_char(&w.input, ch)
+          end
+        elsif kn > 0
+          ki: I32 = 0
+          while ki < kn
+            c = kbuf[ki.to_usize]
+            if ctrl_held and c >= 1 and c <= 26
+              win_input_push_key(&w.input, (c + 96).to_u8, true, shift_held)
+            else
+              win_input_push_key(&w.input, c, ctrl_held, shift_held)
+              if !ctrl_held
+                win_input_push_char(&w.input, c)
+              end
+            end
+            ki += 1
+          end
+        end
+        w.needs_redraw = true
+      end
+    elsif etype == x11_ev_expose
+      w.needs_redraw = true
+    elsif etype == x11_ev_configure_notify
+      nw = x11_read_i32(&ev[0], 56)
+      nh = x11_read_i32(&ev[0], 60)
+      if nw > 0 and nh > 0 and (nw != w.width or nh != w.height)
+        _ = x11_recreate_buffer(w, nw, nh)
+        w.needs_redraw = true
+      end
+    elsif etype == x11_ev_client_message
+      atom = x11_read_u64(&ev[0], 56)
+      if w.wm_delete_atom != 0 and atom == w.wm_delete_atom
+        w.closed = true
+      end
+    end
+  end
+
+  !w.closed
+end
+
+@[nogc]
+def x11_window_close(w: Ptr[X11Window]) -> Void
+  x11_destroy_buffer(w)
+  dpy_opt = w.display
+  if dpy_opt != nil
+    dpy: Ptr[U8] = dpy_opt
+    if w.active_xcursor != 0 and w.fn_free_cursor != nil
+      fc = bitcast[@[nogc] Fn(Ptr[U8], U64) -> I32](w.fn_free_cursor)
+      _ = fc(dpy, w.active_xcursor)
+      w.active_xcursor = 0
+    end
+    gc_opt = w.gc
+    if gc_opt != nil and w.fn_free_gc != nil
+      fgc = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]) -> I32](w.fn_free_gc)
+      gcp: Ptr[U8] = gc_opt
+      _ = fgc(dpy, gcp)
+      w.gc = nil
+    end
+    if w.win_id != 0 and w.fn_destroy_window != nil
+      dw = bitcast[@[nogc] Fn(Ptr[U8], U64) -> I32](w.fn_destroy_window)
+      _ = dw(dpy, w.win_id)
+      w.win_id = 0
+    end
+    if w.fn_close_display != nil
+      cd = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](w.fn_close_display)
+      _ = cd(dpy)
+    end
+    w.display = nil
+  end
+  dl_opt = w.dl_handle
+  if dl_opt != nil
+    dl: Ptr[U8] = dl_opt
+    _ = x11_dlclose(dl)
+    w.dl_handle = nil
+  end
+  w.conn_fd = -1
+  w.connected = false
+  w.closed = true
+end

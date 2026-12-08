@@ -1,0 +1,476 @@
+# Thread-safe playback queue supporting sequential, shuffled, repeat-all, and repeat-one navigation.
+
+import "std/rand" as rand
+import "std/thread" as thread
+import "ythc/models"
+
+class PlaybackQueue
+  mtx: Mutex
+  items: Array[Track]
+  original_order: Array[Track]
+  cur_index: I64
+  rep_mode: RepeatMode
+  shuffled: Bool
+  rng_state: U64
+
+  def initialize(initial_tracks: Array[Track]? = nil, seed: U64 = 0)
+    @mtx = Mutex.new()
+    @items = Array[Track].new()
+    @original_order = Array[Track].new()
+    @cur_index = -1
+    @rep_mode = RepeatMode.none
+    @shuffled = false
+    if seed != 0
+      @rng_state = seed
+    else
+      rr = rand.u64()
+      match rr
+      when .ok(v)
+        @rng_state = v
+      when .err(_)
+        @rng_state = 0x9E3779B97F4A7C15.to_u64
+      end
+      if @rng_state == 0
+        @rng_state = 0x9E3779B97F4A7C15.to_u64
+      end
+    end
+
+    if initial_tracks != nil and initial_tracks.len > 0
+      i: Usize = 0
+      while i < initial_tracks.len
+        @items.push(initial_tracks[i].clone_track())
+        @original_order.push(initial_tracks[i].clone_track())
+        i += 1
+      end
+      @cur_index = 0
+    end
+  end
+
+  def next_u64() -> U64
+    x = @rng_state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    if x == 0
+      x = 0x9E3779B97F4A7C15.to_u64
+    end
+    @rng_state = x
+    x
+  end
+
+  def uniform_range(lo: Usize, hi: Usize) -> Usize
+    if hi <= lo
+      return lo
+    end
+    span = (hi - lo).to_u64
+    lo + (self.next_u64() % span).to_usize
+  end
+
+  def tracks() -> Array[Track]
+    @mtx.lock()
+    out = Array[Track].new()
+    i: Usize = 0
+    while i < @items.len
+      out.push(@items[i].clone_track())
+      i += 1
+    end
+    @mtx.unlock()
+    out
+  end
+
+  def empty() -> Bool
+    @mtx.lock()
+    e = (@items.len == 0)
+    @mtx.unlock()
+    e
+  end
+
+  def size() -> Usize
+    @mtx.lock()
+    n = @items.len
+    @mtx.unlock()
+    n
+  end
+
+  def current_index() -> I64
+    @mtx.lock()
+    idx = @cur_index
+    @mtx.unlock()
+    idx
+  end
+
+  def repeat_mode() -> RepeatMode
+    @mtx.lock()
+    m = @rep_mode
+    @mtx.unlock()
+    m
+  end
+
+  def shuffle() -> Bool
+    @mtx.lock()
+    s = @shuffled
+    @mtx.unlock()
+    s
+  end
+
+  def has_current_track() -> Bool
+    @mtx.lock()
+    ok = (@cur_index >= 0 and @cur_index < @items.len.to_i64)
+    @mtx.unlock()
+    ok
+  end
+
+  def current_track() -> Track?
+    @mtx.lock()
+    if @cur_index < 0 or @cur_index >= @items.len.to_i64
+      @mtx.unlock()
+      return nil
+    end
+    tr = @items[@cur_index.to_usize].clone_track()
+    @mtx.unlock()
+    tr
+  end
+
+  def append(track: Track) -> Usize
+    @mtx.lock()
+    @original_order.push(track.clone_track())
+    if @shuffled and @items.len > (@cur_index + 1).to_usize
+      lo = (@cur_index + 1).to_usize
+      pos = self.uniform_range(lo, @items.len + 1)
+      next_items = Array[Track].new()
+      i: Usize = 0
+      while i < pos
+        next_items.push(@items[i])
+        i += 1
+      end
+      next_items.push(track.clone_track())
+      while i < @items.len
+        next_items.push(@items[i])
+        i += 1
+      end
+      @items = next_items
+      @mtx.unlock()
+      return pos
+    end
+    @items.push(track.clone_track())
+    if @cur_index < 0
+      @cur_index = 0
+    end
+    idx = @items.len - 1
+    @mtx.unlock()
+    idx
+  end
+
+  def replace_and_play(track: Track) -> Track
+    @mtx.lock()
+    @items = Array[Track].new()
+    @items.push(track.clone_track())
+    @original_order = Array[Track].new()
+    @original_order.push(track.clone_track())
+    @cur_index = 0
+    @mtx.unlock()
+    track
+  end
+
+  def apply_shuffle_locked(keep_current_first: Bool) -> Void
+    if @items.len <= 1
+      if @items.len == 1 and keep_current_first
+        @cur_index = 0
+      end
+      return
+    end
+    start_idx: Usize = 0
+    if keep_current_first and @cur_index >= 0 and @cur_index < @items.len.to_i64
+      ci = @cur_index.to_usize
+      if ci != 0
+        tmp = @items[0]
+        @items[0] = @items[ci]
+        @items[ci] = tmp
+      end
+      @cur_index = 0
+      start_idx = 1
+    end
+    if @items.len <= start_idx + 1
+      return
+    end
+    i = @items.len - 1
+    while i > start_idx
+      j = self.uniform_range(start_idx, i + 1)
+      tmp = @items[i]
+      @items[i] = @items[j]
+      @items[j] = tmp
+      i -= 1
+    end
+  end
+
+  def replace_all(new_tracks: Array[Track], start_index: I64 = 0) -> Void
+    @mtx.lock()
+    @original_order = Array[Track].new()
+    @items = Array[Track].new()
+    i: Usize = 0
+    while i < new_tracks.len
+      @original_order.push(new_tracks[i].clone_track())
+      @items.push(new_tracks[i].clone_track())
+      i += 1
+    end
+    if @items.len == 0
+      @cur_index = -1
+      @mtx.unlock()
+      return
+    end
+    if @shuffled
+      if start_index > 0 and start_index < @items.len.to_i64
+        @cur_index = start_index
+        self.apply_shuffle_locked(true)
+      else
+        @cur_index = -1
+        self.apply_shuffle_locked(false)
+        @cur_index = 0
+      end
+      @mtx.unlock()
+      return
+    end
+    if start_index >= 0 and start_index < @items.len.to_i64
+      @cur_index = start_index
+    else
+      @cur_index = 0
+    end
+    @mtx.unlock()
+  end
+
+  def play_at(index: I64) -> Track?
+    @mtx.lock()
+    if index < 0 or index >= @items.len.to_i64
+      @mtx.unlock()
+      return nil
+    end
+    @cur_index = index
+    tr = @items[@cur_index.to_usize].clone_track()
+    @mtx.unlock()
+    tr
+  end
+
+  def next_track(manual: Bool) -> Track?
+    @mtx.lock()
+    if @items.len == 0
+      @mtx.unlock()
+      return nil
+    end
+    if @cur_index < 0
+      @cur_index = 0
+      tr = @items[0].clone_track()
+      @mtx.unlock()
+      return tr
+    end
+    if @rep_mode == RepeatMode.one and !manual
+      tr = @items[@cur_index.to_usize].clone_track()
+      @mtx.unlock()
+      return tr
+    end
+    next_idx = @cur_index + 1
+    if next_idx < @items.len.to_i64
+      @cur_index = next_idx
+      tr = @items[@cur_index.to_usize].clone_track()
+      @mtx.unlock()
+      return tr
+    end
+    if @rep_mode == RepeatMode.all
+      @cur_index = 0
+      tr = @items[0].clone_track()
+      @mtx.unlock()
+      return tr
+    end
+    @mtx.unlock()
+    nil
+  end
+
+  def previous_track() -> Track?
+    @mtx.lock()
+    if @items.len == 0
+      @mtx.unlock()
+      return nil
+    end
+    if @cur_index < 0
+      @cur_index = 0
+      tr = @items[0].clone_track()
+      @mtx.unlock()
+      return tr
+    end
+    prev_idx = @cur_index - 1
+    if prev_idx >= 0
+      @cur_index = prev_idx
+      tr = @items[@cur_index.to_usize].clone_track()
+      @mtx.unlock()
+      return tr
+    end
+    if @rep_mode == RepeatMode.all
+      @cur_index = @items.len.to_i64 - 1
+      tr = @items[@cur_index.to_usize].clone_track()
+      @mtx.unlock()
+      return tr
+    end
+    tr = @items[0].clone_track()
+    @mtx.unlock()
+    tr
+  end
+
+  def remove_first_matching_original_locked(target: Track) -> Void
+    next_orig = Array[Track].new()
+    removed_one = false
+    i: Usize = 0
+    while i < @original_order.len
+      item = @original_order[i]
+      if !removed_one and item.id == target.id and item.title == target.title
+        removed_one = true
+      else
+        next_orig.push(item)
+      end
+      i += 1
+    end
+    @original_order = next_orig
+  end
+
+  def remove_at(index: I64) -> Track?
+    @mtx.lock()
+    if index < 0 or index >= @items.len.to_i64
+      @mtx.unlock()
+      return nil
+    end
+    uidx = index.to_usize
+    removed = @items[uidx].clone_track()
+    next_items = Array[Track].new()
+    i: Usize = 0
+    while i < @items.len
+      if i != uidx
+        next_items.push(@items[i])
+      end
+      i += 1
+    end
+    @items = next_items
+    self.remove_first_matching_original_locked(removed)
+
+    if @items.len == 0
+      @cur_index = -1
+    elsif @cur_index >= 0 and index < @cur_index
+      @cur_index -= 1
+    elsif @cur_index >= 0 and index == @cur_index
+      last_idx = @items.len.to_i64 - 1
+      if @cur_index > last_idx
+        @cur_index = last_idx
+      end
+    end
+    @mtx.unlock()
+    removed
+  end
+
+  def replace_track_by_id(old_id: String, replacement: Track) -> Bool
+    if old_id.len == 0
+      return false
+    end
+    @mtx.lock()
+    updated = false
+    i: Usize = 0
+    while i < @items.len
+      if @items[i].id == old_id
+        @items[i] = replacement.clone_track()
+        updated = true
+      end
+      i += 1
+    end
+    oi: Usize = 0
+    while oi < @original_order.len
+      if @original_order[oi].id == old_id
+        @original_order[oi] = replacement.clone_track()
+      end
+      oi += 1
+    end
+    @mtx.unlock()
+    updated
+  end
+
+  def clear() -> Void
+    @mtx.lock()
+    @items = Array[Track].new()
+    @original_order = Array[Track].new()
+    @cur_index = -1
+    @mtx.unlock()
+  end
+
+  def set_shuffle_locked(enabled: Bool) -> Bool
+    if enabled == @shuffled
+      return @shuffled
+    end
+    if enabled
+      @original_order = Array[Track].new()
+      i: Usize = 0
+      while i < @items.len
+        @original_order.push(@items[i].clone_track())
+        i += 1
+      end
+      keep_cur = (@cur_index >= 0 and @cur_index < @items.len.to_i64)
+      self.apply_shuffle_locked(keep_cur)
+      @shuffled = true
+      return true
+    end
+
+    active_id = ""
+    has_active = (@cur_index >= 0 and @cur_index < @items.len.to_i64)
+    if has_active
+      active_id = @items[@cur_index.to_usize].id
+    end
+    @items = Array[Track].new()
+    oi: Usize = 0
+    while oi < @original_order.len
+      @items.push(@original_order[oi].clone_track())
+      oi += 1
+    end
+    @original_order = Array[Track].new()
+    @shuffled = false
+
+    if @items.len == 0
+      @cur_index = -1
+    elsif has_active
+      found: I64 = 0
+      fi: Usize = 0
+      while fi < @items.len
+        if @items[fi].id == active_id
+          found = fi.to_i64
+          break
+        end
+        fi += 1
+      end
+      @cur_index = found
+    elsif @cur_index >= @items.len.to_i64
+      @cur_index = 0
+    end
+    false
+  end
+
+  def toggle_shuffle() -> Bool
+    @mtx.lock()
+    r = self.set_shuffle_locked(!@shuffled)
+    @mtx.unlock()
+    r
+  end
+
+  def set_shuffle(enabled: Bool) -> Bool
+    @mtx.lock()
+    r = self.set_shuffle_locked(enabled)
+    @mtx.unlock()
+    r
+  end
+
+  def cycle_repeat_mode() -> RepeatMode
+    @mtx.lock()
+    if @rep_mode == RepeatMode.none
+      @rep_mode = RepeatMode.all
+    elsif @rep_mode == RepeatMode.all
+      @rep_mode = RepeatMode.one
+    else
+      @rep_mode = RepeatMode.none
+    end
+    m = @rep_mode
+    @mtx.unlock()
+    m
+  end
+end

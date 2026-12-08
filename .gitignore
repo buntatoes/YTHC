@@ -1,8 +1,7 @@
 /build/
 /dist/
-/.dub/
 *.o
 *.a
-/ytdc
-/ytdc-test-*
+/ythc
+/ythc-test-*
 .DS_Store

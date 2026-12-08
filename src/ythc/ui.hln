@@ -1,0 +1,2129 @@
+# Pure-H native GUI for YTHC built on win/window, gfx/canvas, gfx/font, and gfx/icons.
+# Zero GTK4 dependency: renders directly to Wayland wl_shm or X11 ARGB8888 surfaces.
+
+import "std/math" as math
+import "std/process" as process
+import "std/str" as str
+import "std/thread" as thread
+import "std/time" as time
+import "win/events"
+import "win/window"
+import "gfx/color"
+import "gfx/font"
+import "gfx/canvas"
+import "gfx/icons"
+import "ythc/art_cache"
+import "ythc/controller"
+import "ythc/models"
+import "ythc/platform" as platform
+import "ythc/ui_theme"
+import "ythc/ui_viz"
+import "ythc/visualizer" as visualizer
+
+struct UiLayout
+  header: Rect
+  library_panel: Rect
+  results_panel: Rect
+  queue_panel: Rect
+  viz_rect: Rect
+  player_bar: Rect
+end
+
+def compute_ui_layout(w: I32, h: I32, viz_visible: Bool, viz_expanded: Bool) -> UiLayout
+  pad: I32 = 12
+  gap: I32 = 10
+  inner_w = w - pad * 2
+  if inner_w < 200
+    inner_w = 200
+  end
+
+  hdr_h: I32 = 60
+  header = Rect.new(pad, pad, inner_w, hdr_h)
+
+  bar_h: I32 = 88
+  bar_y = h - pad - bar_h
+  if bar_y < pad + hdr_h + 120
+    bar_y = pad + hdr_h + 120
+  end
+  player_bar = Rect.new(pad, bar_y, inner_w, bar_h)
+
+  viz_h: I32 = 0
+  if viz_visible
+    if viz_expanded
+      viz_h = 156
+    else
+      viz_h = 74
+    end
+  end
+
+  viz_rect = Rect.new(pad, bar_y, inner_w, 0)
+  main_bottom = bar_y - gap
+  if viz_h > 0
+    vy = bar_y - gap - viz_h
+    if vy > pad + hdr_h + 110
+      viz_rect = Rect.new(pad, vy, inner_w, viz_h)
+      main_bottom = vy - gap
+    end
+  end
+
+  main_y = pad + hdr_h + gap
+  main_h = main_bottom - main_y
+  if main_h < 100
+    main_h = 100
+  end
+
+  lib_w: I32 = 242
+  que_w: I32 = 270
+  if inner_w < 980
+    lib_w = 204
+    que_w = 224
+  end
+  if inner_w < 740
+    lib_w = 170
+    que_w = 185
+  end
+
+  res_w = inner_w - lib_w - que_w - gap * 2
+  if res_w < 220
+    res_w = 220
+  end
+
+  lib_rect = Rect.new(pad, main_y, lib_w, main_h)
+  res_rect = Rect.new(pad + lib_w + gap, main_y, res_w, main_h)
+  que_rect = Rect.new(pad + lib_w + gap + res_w + gap, main_y, que_w, main_h)
+
+  UiLayout.new(header, lib_rect, res_rect, que_rect, viz_rect, player_bar)
+end
+
+@[repr(U32)]
+enum UiEventKind
+  search_results = 0
+  playlists = 1
+  playlist_tracks = 2
+  queue_changed = 3
+  loading = 4
+  track_started = 5
+  state_changed = 6
+  time_updated = 7
+  repeat_changed = 8
+  shuffle_changed = 9
+  status_msg = 10
+  auth_prompt = 11
+  auth_changed = 12
+  auth_error = 13
+  raise_win = 14
+  quit_app = 15
+  art_ready = 16
+end
+
+class UiEvent
+  kind: UiEventKind
+  tracks: Array[Track]
+  playlists: Array[Playlist]
+  playlist: Playlist?
+  track: Track?
+  index_val: I64
+  state_val: PlaybackState
+  pos_val: F64
+  dur_val: F64
+  rep_val: RepeatMode
+  bool_val: Bool
+  str_a: String
+  str_b: String
+
+  def initialize(kind: UiEventKind)
+    @kind = kind
+    @tracks = Array[Track].new()
+    @playlists = Array[Playlist].new()
+    @playlist = nil
+    @track = nil
+    @index_val = -1
+    @state_val = PlaybackState.stopped
+    @pos_val = 0.0
+    @dur_val = 0.0
+    @rep_val = RepeatMode.none
+    @bool_val = false
+    @str_a = ""
+    @str_b = ""
+  end
+end
+
+class UiState
+  playlists: Array[Playlist]
+  results: Array[Track]
+  queue_tracks: Array[Track]
+  queue_index: I64
+  active_playlist_id: String
+  selected_playlist_idx: I64
+
+  results_heading: String
+  results_subheading: String
+  status_text: String
+  playlist_hint: String
+
+  now_title: String
+  now_artist: String
+  now_thumb_url: String
+  play_state: PlaybackState
+  elapsed_sec: F64
+  duration_sec: F64
+  volume_pct: F64
+  unmuted_volume: F64
+  muted: Bool
+  shuffle_on: Bool
+  repeat_mode: RepeatMode
+  viz_mode: I32 # 0=Wave, 1=Wave+, 2=Off
+
+  search_text: String
+  search_focused: Bool
+  songs_only: Bool
+
+  scroll_playlists: I32
+  scroll_results: I32
+  scroll_queue: I32
+
+  show_help_modal: Bool
+  show_signin_modal: Bool
+  signin_code: String
+  signin_url: String
+
+  active_widget_id: U32
+  dragging_seek: Bool
+  seek_preview_sec: F64
+  dragging_vol: Bool
+  should_quit: Bool
+
+  def initialize()
+    @playlists = Array[Playlist].new()
+    @results = Array[Track].new()
+    @queue_tracks = Array[Track].new()
+    @queue_index = -1
+    @active_playlist_id = ""
+    @selected_playlist_idx = -1
+
+    @results_heading = "Discover"
+    @results_subheading = "Search YouTube Music or select a playlist"
+    @status_text = "Ready"
+    @playlist_hint = "Sign in to browse playlists, or paste a playlist URL in Search."
+
+    @now_title = "Nothing playing"
+    @now_artist = "Search or pick a playlist"
+    @now_thumb_url = ""
+    @play_state = PlaybackState.stopped
+    @elapsed_sec = 0.0
+    @duration_sec = 0.0
+    @volume_pct = 80.0
+    @unmuted_volume = 80.0
+    @muted = false
+    @shuffle_on = false
+    @repeat_mode = RepeatMode.none
+    @viz_mode = 0
+
+    @search_text = ""
+    @search_focused = false
+    @songs_only = true
+
+    @scroll_playlists = 0
+    @scroll_results = 0
+    @scroll_queue = 0
+
+    @show_help_modal = false
+    @show_signin_modal = false
+    @signin_code = ""
+    @signin_url = ""
+
+    @active_widget_id = 0
+    @dragging_seek = false
+    @seek_preview_sec = 0.0
+    @dragging_vol = false
+    @should_quit = false
+  end
+end
+
+def read_clipboard_text() -> String
+  # Best-effort clipboard paste on Wayland (wl-paste) or X11 (xclip)
+  a1 = Array[String].new()
+  a1.push("-n")
+  r1 = process.capture("wl-paste", a1)
+  match r1
+  when .ok(out1)
+    if out1.status == 0 and out1.stdout.len > 0
+      return str.trim(out1.stdout)
+    end
+  when .err(_)
+    a2 = Array[String].new()
+    a2.push("-o")
+    a2.push("-selection")
+    a2.push("clipboard")
+    r2 = process.capture("xclip", a2)
+    match r2
+    when .ok(out2)
+      if out2.status == 0 and out2.stdout.len > 0
+        return str.trim(out2.stdout)
+      end
+    when .err(_)
+      return ""
+    end
+  end
+  ""
+end
+
+class YthcUi
+  ctrl: Controller
+  art_cache: ArtCache
+  visualizer: AudioVisualizer
+  theme_mgr: DesktopThemeManager
+  state: UiState
+  initial_query: String
+
+  ev_mtx: Mutex
+  ev_queue: Array[UiEvent]
+  art_requested: Array[String]
+  dirty: Bool
+  next_id: U32
+  cursor_hint: CursorShape
+  viz_started: Bool
+  last_tick_ms: I64
+
+  # Click triggers recorded during immediate-mode render
+  trig_search: Bool
+  trig_account: Bool
+  trig_reload_pl: Bool
+  trig_open_pl: I64
+  trig_play_pl: I64
+  trig_play_all: Bool
+  trig_play_res: I64
+  trig_enq_res: I64
+  trig_clear_q: Bool
+  trig_play_q: I64
+  trig_rem_q: I64
+  trig_prev: Bool
+  trig_play_pause: Bool
+  trig_next: Bool
+  trig_shuffle: Bool
+  trig_repeat: Bool
+  trig_mute: Bool
+  trig_viz: Bool
+  trig_help: Bool
+  trig_open_browser: Bool
+  trig_cancel_signin: Bool
+  trig_seek_target: F64
+  trig_vol_target: F64
+
+  def initialize(ctrl: Controller, initial_query: String = "")
+    @ctrl = ctrl
+    @art_cache = ArtCache.new()
+    @visualizer = AudioVisualizer.new()
+    @theme_mgr = DesktopThemeManager.new()
+    @state = UiState.new()
+    @initial_query = str.trim(initial_query)
+    @ev_mtx = Mutex.new()
+    @ev_queue = Array[UiEvent].new()
+    @art_requested = Array[String].new()
+    @dirty = true
+    @next_id = 1
+    @cursor_hint = CursorShape.default
+    @viz_started = false
+    @last_tick_ms = time.monotonic_ms()
+
+    @state.volume_pct = @ctrl.player.volume()
+    @state.unmuted_volume = @state.volume_pct
+    self.reset_triggers()
+    self.bind_controller()
+  end
+
+  def reset_triggers() -> Void
+    @trig_search = false
+    @trig_account = false
+    @trig_reload_pl = false
+    @trig_open_pl = -1
+    @trig_play_pl = -1
+    @trig_play_all = false
+    @trig_play_res = -1
+    @trig_enq_res = -1
+    @trig_clear_q = false
+    @trig_play_q = -1
+    @trig_rem_q = -1
+    @trig_prev = false
+    @trig_play_pause = false
+    @trig_next = false
+    @trig_shuffle = false
+    @trig_repeat = false
+    @trig_mute = false
+    @trig_viz = false
+    @trig_help = false
+    @trig_open_browser = false
+    @trig_cancel_signin = false
+    @trig_seek_target = -1.0
+    @trig_vol_target = -1.0
+  end
+
+  def push_event(ev: UiEvent) -> Void
+    @ev_mtx.lock()
+    @ev_queue.push(ev)
+    @ev_mtx.unlock()
+  end
+
+  def bind_controller() -> Void
+    self_ref = self
+    @ctrl.on_search_results = fn(tracks: Array[Track]) do
+      ev = UiEvent.new(UiEventKind.search_results)
+      ev.tracks = tracks
+      self_ref.push_event(ev)
+    end
+    @ctrl.on_playlists = fn(pls: Array[Playlist]) do
+      ev = UiEvent.new(UiEventKind.playlists)
+      ev.playlists = pls
+      self_ref.push_event(ev)
+    end
+    @ctrl.on_playlist_tracks = fn(pl: Playlist, tracks: Array[Track]) do
+      ev = UiEvent.new(UiEventKind.playlist_tracks)
+      ev.playlist = pl
+      ev.tracks = tracks
+      self_ref.push_event(ev)
+    end
+    @ctrl.on_queue_changed = fn(tracks: Array[Track], idx: I64) do
+      ev = UiEvent.new(UiEventKind.queue_changed)
+      ev.tracks = tracks
+      ev.index_val = idx
+      self_ref.push_event(ev)
+    end
+    @ctrl.on_loading = fn(tr: Track) do
+      ev = UiEvent.new(UiEventKind.loading)
+      ev.track = tr
+      self_ref.push_event(ev)
+    end
+    @ctrl.on_track_started = fn(tr: Track) do
+      ev = UiEvent.new(UiEventKind.track_started)
+      ev.track = tr
+      self_ref.push_event(ev)
+    end
+    @ctrl.on_state_changed = fn(st: PlaybackState, tr: Track?) do
+      ev = UiEvent.new(UiEventKind.state_changed)
+      ev.state_val = st
+      ev.track = tr
+      self_ref.push_event(ev)
+    end
+    @ctrl.on_time_updated = fn(pos: F64, dur: F64) do
+      ev = UiEvent.new(UiEventKind.time_updated)
+      ev.pos_val = pos
+      ev.dur_val = dur
+      self_ref.push_event(ev)
+    end
+    @ctrl.on_repeat_changed = fn(mode: RepeatMode) do
+      ev = UiEvent.new(UiEventKind.repeat_changed)
+      ev.rep_val = mode
+      self_ref.push_event(ev)
+    end
+    @ctrl.on_shuffle_changed = fn(on: Bool) do
+      ev = UiEvent.new(UiEventKind.shuffle_changed)
+      ev.bool_val = on
+      self_ref.push_event(ev)
+    end
+    @ctrl.on_error = fn(msg: String) do
+      ev = UiEvent.new(UiEventKind.status_msg)
+      ev.str_a = msg
+      self_ref.push_event(ev)
+    end
+    @ctrl.on_auth_prompt = fn(code: String, url: String) do
+      ev = UiEvent.new(UiEventKind.auth_prompt)
+      ev.str_a = code
+      ev.str_b = url
+      self_ref.push_event(ev)
+    end
+    @ctrl.on_auth_changed = fn(signed: Bool) do
+      ev = UiEvent.new(UiEventKind.auth_changed)
+      ev.bool_val = signed
+      self_ref.push_event(ev)
+    end
+    @ctrl.on_auth_error = fn(msg: String) do
+      ev = UiEvent.new(UiEventKind.auth_error)
+      ev.str_a = msg
+      self_ref.push_event(ev)
+    end
+    @ctrl.on_raise_requested = fn() do
+      self_ref.push_event(UiEvent.new(UiEventKind.raise_win))
+    end
+    @ctrl.on_quit_requested = fn() do
+      self_ref.push_event(UiEvent.new(UiEventKind.quit_app))
+    end
+  end
+
+  def sync_viz_capture() -> Void
+    should_capture = (@state.viz_mode != 2) and (@state.play_state == PlaybackState.playing)
+    if should_capture and !@viz_started
+      @visualizer.start()
+      @viz_started = true
+    elsif !should_capture and @viz_started
+      @visualizer.stop()
+      @viz_started = false
+    end
+  end
+
+  def drain_events() -> Void
+    @ev_mtx.lock()
+    pending = @ev_queue
+    if pending.len > 0
+      @ev_queue = Array[UiEvent].new()
+    end
+    @ev_mtx.unlock()
+
+    if pending.len == 0
+      return
+    end
+    @dirty = true
+
+    i: Usize = 0
+    while i < pending.len
+      ev = pending[i]
+      i += 1
+
+      if ev.kind == UiEventKind.search_results
+        @state.active_playlist_id = ""
+        @state.selected_playlist_idx = -1
+        @state.results = ev.tracks
+        @state.scroll_results = 0
+        @state.results_heading = "Search Results"
+        @state.results_subheading = "#{ev.tracks.len} tracks"
+        if ev.tracks.len > 0
+          @state.status_text = "Found #{ev.tracks.len} tracks"
+        else
+          @state.status_text = "No results found"
+        end
+      elsif ev.kind == UiEventKind.playlists
+        @state.playlists = ev.playlists
+        @state.scroll_playlists = 0
+        if @ctrl.account_state() != AccountState.signed_in
+          @state.playlist_hint = "Sign in to browse playlists, or paste a playlist URL in Search."
+        elsif ev.playlists.len == 0
+          @state.playlist_hint = "No playlists found on this account."
+        else
+          @state.playlist_hint = ""
+        end
+      elsif ev.kind == UiEventKind.playlist_tracks
+        pl_opt = ev.playlist
+        if pl_opt != nil
+          @state.active_playlist_id = pl_opt.id
+          @state.results_heading = pl_opt.title
+          if pl_opt.author.len > 0
+            @state.results_subheading = "#{ev.tracks.len} songs • #{pl_opt.author}"
+          else
+            @state.results_subheading = "#{ev.tracks.len} songs"
+          end
+        end
+        @state.results = ev.tracks
+        @state.scroll_results = 0
+        if ev.tracks.len > 0 and @ctrl.player.state() == PlaybackState.stopped
+          @state.status_text = "Loaded #{ev.tracks.len} songs"
+        elsif ev.tracks.len == 0
+          @state.status_text = "Playlist has no readable tracks"
+        end
+      elsif ev.kind == UiEventKind.queue_changed
+        @state.queue_tracks = ev.tracks
+        @state.queue_index = ev.index_val
+      elsif ev.kind == UiEventKind.loading
+        tr_opt = ev.track
+        if tr_opt != nil
+          @state.status_text = "Loading stream..."
+          @state.now_title = tr_opt.title
+          @state.now_artist = tr_opt.artist
+          @state.now_thumb_url = tr_opt.thumbnail_url
+        end
+      elsif ev.kind == UiEventKind.track_started
+        tr_opt = ev.track
+        if tr_opt != nil
+          @state.status_text = "Buffering stream..."
+          @state.now_title = tr_opt.title
+          @state.now_artist = tr_opt.artist
+          @state.now_thumb_url = tr_opt.thumbnail_url
+        end
+      elsif ev.kind == UiEventKind.state_changed
+        @state.play_state = ev.state_val
+        if ev.state_val == PlaybackState.playing
+          if @state.duration_sec > 0.0
+            @state.status_text = "Playing"
+          else
+            @state.status_text = "Buffering stream..."
+          end
+        elsif ev.state_val == PlaybackState.paused
+          @state.status_text = "Paused"
+        else
+          @state.status_text = "Stopped"
+          @state.elapsed_sec = 0.0
+          @state.duration_sec = 0.0
+        end
+        tr_opt = ev.track
+        if tr_opt != nil
+          @state.now_title = tr_opt.title
+          @state.now_artist = tr_opt.artist
+          @state.now_thumb_url = tr_opt.thumbnail_url
+        elsif ev.state_val == PlaybackState.stopped
+          @state.now_title = "Nothing playing"
+          @state.now_artist = "Search or pick a playlist"
+          @state.now_thumb_url = ""
+        end
+        self.sync_viz_capture()
+      elsif ev.kind == UiEventKind.time_updated
+        if !@state.dragging_seek
+          @state.elapsed_sec = ev.pos_val
+        end
+        if ev.dur_val > 0.0 and ev.dur_val != @state.duration_sec and @state.play_state == PlaybackState.playing
+          @state.status_text = "Playing"
+        end
+        @state.duration_sec = ev.dur_val
+      elsif ev.kind == UiEventKind.repeat_changed
+        @state.repeat_mode = ev.rep_val
+      elsif ev.kind == UiEventKind.shuffle_changed
+        @state.shuffle_on = ev.bool_val
+      elsif ev.kind == UiEventKind.status_msg
+        @state.status_text = ev.str_a
+      elsif ev.kind == UiEventKind.auth_prompt
+        @state.signin_code = ev.str_a
+        @state.signin_url = ev.str_b
+        @state.show_signin_modal = true
+      elsif ev.kind == UiEventKind.auth_changed
+        @state.show_signin_modal = false
+        if ev.bool_val
+          @state.status_text = "Signed in"
+          @state.playlist_hint = "Loading playlists..."
+          @ctrl.load_playlists_async()
+        else
+          @state.status_text = "Signed out"
+          @state.playlists = Array[Playlist].new()
+          @state.playlist_hint = "Sign in to browse playlists, or paste a playlist URL in Search."
+        end
+      elsif ev.kind == UiEventKind.auth_error
+        @state.show_signin_modal = false
+        @state.status_text = ev.str_a
+      elsif ev.kind == UiEventKind.quit_app
+        @state.should_quit = true
+      elsif ev.kind == UiEventKind.art_ready
+        @dirty = true
+      end
+    end
+  end
+
+  def request_art(url: String) -> Void
+    if url.len == 0 or !is_allowed_thumb_url(url)
+      return
+    end
+    i: Usize = 0
+    while i < @art_requested.len
+      if @art_requested[i] == url
+        return
+      end
+      i += 1
+    end
+    if @art_requested.len >= 512
+      @art_requested = Array[String].new()
+    end
+    @art_requested.push(url)
+    self_ref = self
+    @art_cache.fetch_async(url, fn(_u: String, _b: Array[U8]) do
+      self_ref.push_event(UiEvent.new(UiEventKind.art_ready))
+    end)
+  end
+
+  def draw_art_slot(c: Ptr[Canvas], r: Rect, rad: I32, url: String, th: Theme) -> Void
+    if url.len > 0
+      bmp = @art_cache.get_or_decode_bitmap(url, r.w)
+      if bmp != nil
+        canvas_blit_argb_rounded(c, r, rad, bmp.pixels, bmp.size, bmp.size)
+        return
+      end
+      self.request_art(url)
+    end
+    canvas_fill_rounded_rect(c, r, rad, th.surface_hover, 1, th.panel_border)
+    icon_music_note(c, r.x + r.w / 2, r.y + r.h / 2, (r.w * 28) / 100, th.text_muted)
+  end
+
+  def alloc_id() -> U32
+    id = @next_id
+    @next_id += 1
+    id
+  end
+
+  def button_hit(id: U32, r: Rect, inp: WinInput, modal_blocking: Bool) -> Bool
+    if modal_blocking
+      return false
+    end
+    hovered = rect_contains(r, inp.mouse_x, inp.mouse_y)
+    if hovered
+      @cursor_hint = CursorShape.pointer
+    end
+    if hovered and inp.mouse_pressed
+      @state.active_widget_id = id
+    end
+    hovered and inp.mouse_released and @state.active_widget_id == id
+  end
+
+  def trigger_search() -> Void
+    q = str.trim(@state.search_text)
+    if q.len == 0
+      return
+    end
+    @state.active_playlist_id = ""
+    @state.selected_playlist_idx = -1
+    @state.results_heading = "Searching..."
+    @state.results_subheading = q
+    @state.status_text = "Searching..."
+    @ctrl.search_async(q, @state.songs_only)
+    @dirty = true
+  end
+
+  def toggle_mute() -> Void
+    if @state.muted
+      @state.muted = false
+      restore = @state.unmuted_volume
+      if restore <= 0.0
+        restore = 80.0
+      end
+      @state.volume_pct = restore
+      @ctrl.set_volume(restore)
+    else
+      if @state.volume_pct > 0.0
+        @state.unmuted_volume = @state.volume_pct
+      end
+      @state.muted = true
+      @state.volume_pct = 0.0
+      @ctrl.set_volume(0.0)
+    end
+    @dirty = true
+  end
+
+  def cycle_viz_mode() -> Void
+    @state.viz_mode = (@state.viz_mode + 1) % 3
+    self.sync_viz_capture()
+    @dirty = true
+  end
+
+  def handle_keyboard(inp: WinInput) -> Void
+    if inp.f1_pressed
+      @state.show_help_modal = !@state.show_help_modal
+      @dirty = true
+      return
+    end
+    if inp.escape_pressed
+      if @state.show_help_modal
+        @state.show_help_modal = false
+        @dirty = true
+        return
+      end
+      if @state.show_signin_modal
+        @state.show_signin_modal = false
+        @ctrl.cancel_sign_in()
+        @state.status_text = "Sign in cancelled"
+        @dirty = true
+        return
+      end
+      if @state.search_focused
+        @state.search_focused = false
+        @dirty = true
+        return
+      end
+    end
+
+    # Global Ctrl shortcuts
+    ki: Usize = 0
+    while ki < inp.key_event_count
+      ke = inp.key_events[ki]
+      ki += 1
+      if ke.ctrl
+        if ke.ch == 'q' or ke.ch == 'Q'
+          @state.should_quit = true
+          return
+        elsif ke.ch == 'k' or ke.ch == 'K'
+          @state.search_focused = true
+          @dirty = true
+          return
+        elsif (ke.ch == 'v' or ke.ch == 'V') and @state.search_focused
+          clip = read_clipboard_text()
+          if clip.len > 0
+            @state.search_text = @state.search_text + clip
+            @dirty = true
+          end
+          return
+        end
+      end
+    end
+
+    if @state.show_help_modal or @state.show_signin_modal
+      return
+    end
+
+    if @state.search_focused
+      if inp.backspace_count > 0 and @state.search_text.len > 0
+        b_left = inp.backspace_count
+        while b_left > 0 and @state.search_text.len > 0
+          @state.search_text = @state.search_text.slice(0, @state.search_text.len - 1).to_string
+          b_left -= 1
+        end
+        @dirty = true
+      end
+      if inp.key_char_count > 0
+        buf = Array[U8].new()
+        si: Usize = 0
+        while si < @state.search_text.len
+          buf.push(@state.search_text[si])
+          si += 1
+        end
+        ci: Usize = 0
+        while ci < inp.key_char_count
+          if buf.len < 256
+            buf.push(inp.key_chars[ci])
+          end
+          ci += 1
+        end
+        @state.search_text = buf.as_slice.to_string
+        @dirty = true
+      end
+      if inp.enter_pressed
+        self.trigger_search()
+      end
+      return
+    end
+
+    # Single-key shortcuts when search is not focused
+    ki = 0
+    while ki < inp.key_event_count
+      ke = inp.key_events[ki]
+      ki += 1
+      if ke.ctrl
+        next
+      end
+      if ke.ch == '/'
+        @state.search_focused = true
+        @dirty = true
+      elsif ke.ch == '?'
+        @state.show_help_modal = true
+        @dirty = true
+      elsif ke.ch == ' '
+        @ctrl.toggle_pause()
+      elsif ke.ch == 'n' or ke.ch == 'N'
+        @ctrl.next_track(true)
+      elsif ke.ch == 'p' or ke.ch == 'P'
+        @ctrl.previous_track()
+      elsif ke.ch == 's' or ke.ch == 'S'
+        _ = @ctrl.toggle_shuffle()
+      elsif ke.ch == 'r' or ke.ch == 'R'
+        _ = @ctrl.cycle_repeat_mode()
+      elsif ke.ch == 'm' or ke.ch == 'M'
+        self.toggle_mute()
+      elsif ke.ch == 'v' or ke.ch == 'V'
+        self.cycle_viz_mode()
+      end
+    end
+  end
+
+  def render_header(c: Ptr[Canvas], r: Rect, th: Theme, inp: WinInput, modal_open: Bool) -> Void
+    rad = th.corner_radius
+    if rad < 8
+      rad = 8
+    end
+    canvas_fill_shadow(c, r, rad, 8, 3, th.shadow)
+    canvas_fill_rounded_gradient(c, r, rad, th.panel_header_bg, th.panel_bg, false, 1, th.panel_border, th.panel_highlight)
+
+    # Brand badge
+    brand_r = Rect.new(r.x + 12, r.y + 12, 92, 36)
+    canvas_fill_rounded_gradient(c, brand_r, 9, th.accent, th.accent_end, true, 0, th.accent, rgba(255, 255, 255, 65))
+    icon_play(c, brand_r.x + 19, brand_r.y + 18, 7, th.accent_text)
+    th_h = canvas_text_height_px(c, 15, true)
+    canvas_draw_text_px(c, brand_r.x + 32, brand_r.y + (brand_r.h - th_h) / 2 + 1, "YTHC", 15, true, th.accent_text)
+
+    # Account button
+    acc_lbl = "Sign in"
+    acc_state = @ctrl.account_state()
+    if acc_state == AccountState.signed_in
+      acc_lbl = "Sign out"
+    elsif acc_state == AccountState.waiting
+      acc_lbl = "Signing in..."
+    end
+    acc_tw = canvas_measure_text_px(c, acc_lbl, 12, true)
+    acc_w = acc_tw + 24
+    if acc_w < 84
+      acc_w = 84
+    end
+    acc_r = Rect.new(brand_r.x + brand_r.w + 10, r.y + 14, acc_w, 32)
+    acc_id = self.alloc_id()
+    acc_hov = !modal_open and rect_contains(acc_r, inp.mouse_x, inp.mouse_y)
+    if self.button_hit(acc_id, acc_r, inp, modal_open)
+      @trig_account = true
+    end
+    acc_bg = th.surface
+    acc_bdr = th.panel_border
+    if acc_hov
+      acc_bg = th.surface_hover
+      acc_bdr = th.accent
+    end
+    canvas_fill_rounded_rect(c, acc_r, 16, acc_bg, 1, acc_bdr)
+    t12_h = canvas_text_height_px(c, 12, true)
+    canvas_draw_text_px(c, acc_r.x + (acc_r.w - acc_tw) / 2, acc_r.y + (acc_r.h - t12_h) / 2 + 1, acc_lbl, 12, true, th.text)
+
+    # Right side: Help (?) button + Status Pill
+    help_r = Rect.new(r.x + r.w - 44, r.y + 14, 32, 32)
+    help_id = self.alloc_id()
+    help_hov = !modal_open and rect_contains(help_r, inp.mouse_x, inp.mouse_y)
+    if self.button_hit(help_id, help_r, inp, modal_open)
+      @trig_help = true
+    end
+    help_bg = th.surface
+    help_bdr = th.panel_border
+    if help_hov
+      help_bg = th.surface_hover
+      help_bdr = th.accent
+    end
+    canvas_fill_rounded_rect(c, help_r, 16, help_bg, 1, help_bdr)
+    qw = canvas_measure_text_px(c, "?", 14, true)
+    qh = canvas_text_height_px(c, 14, true)
+    canvas_draw_text_px(c, help_r.x + (help_r.w - qw) / 2, help_r.y + (help_r.h - qh) / 2 + 1, "?", 14, true, th.text)
+
+    st_max_w: I32 = 165
+    if r.w < 960
+      st_max_w = 120
+    end
+    st_text = canvas_ellipsize(c, @state.status_text, st_max_w - 24, 12, true)
+    st_tw = canvas_measure_text_px(c, st_text, 12, true)
+    st_w = st_tw + 26
+    if st_w < 68
+      st_w = 68
+    end
+    st_r = Rect.new(help_r.x - 8 - st_w, r.y + 15, st_w, 30)
+    dot_col = th.text_muted
+    if @state.play_state == PlaybackState.playing
+      dot_col = th.success
+    elsif @state.play_state == PlaybackState.loading
+      dot_col = th.warning
+    elsif @state.play_state == PlaybackState.paused
+      dot_col = th.accent
+    end
+    canvas_fill_rounded_rect(c, st_r, 15, th.input_bg, 1, th.panel_border)
+    canvas_fill_circle(c, st_r.x + 11, st_r.y + st_r.h / 2, 3, dot_col)
+    canvas_draw_text_px(c, st_r.x + 19, st_r.y + (st_r.h - t12_h) / 2 + 1, st_text, 12, true, th.text)
+
+    # Search controls between Account button and Status pill
+    left_edge = acc_r.x + acc_r.w + 14
+    right_edge = st_r.x - 14
+    search_btn_w: I32 = 76
+    songs_btn_w: I32 = 68
+    box_w = right_edge - left_edge - search_btn_w - songs_btn_w - 16
+    if box_w < 120
+      box_w = 120
+    end
+
+    # Search Input
+    sbox = Rect.new(left_edge, r.y + 12, box_w, 36)
+    sbox_id = self.alloc_id()
+    sbox_hov = !modal_open and rect_contains(sbox, inp.mouse_x, inp.mouse_y)
+    if sbox_hov
+      @cursor_hint = CursorShape.text
+    end
+    if !modal_open and inp.mouse_pressed
+      @state.search_focused = sbox_hov
+      if sbox_hov
+        @state.active_widget_id = sbox_id
+      end
+      @dirty = true
+    end
+    sb_bdr = th.panel_border
+    sb_bw: I32 = 1
+    if @state.search_focused
+      sb_bdr = th.accent
+      sb_bw = 2
+    elsif sbox_hov
+      sb_bdr = th.text_muted
+    end
+    canvas_fill_rounded_rect(c, sbox, 18, th.input_bg, sb_bw, sb_bdr)
+    icon_search(c, sbox.x + 18, sbox.y + sbox.h / 2, 7, th.text_muted)
+
+    txt_area = Rect.new(sbox.x + 32, sbox.y + 4, sbox.w - 44, sbox.h - 8)
+    canvas_push_clip(c, txt_area)
+    t14_h = canvas_text_height_px(c, 14, false)
+    ty = sbox.y + (sbox.h - t14_h) / 2 + 1
+    if @state.search_text.len > 0
+      tw = canvas_measure_text_px(c, @state.search_text, 14, false)
+      draw_x = txt_area.x
+      if tw > txt_area.w - 6
+        draw_x = txt_area.x + (txt_area.w - 6) - tw
+      end
+      canvas_draw_text_px(c, draw_x, ty, @state.search_text, 14, false, th.text)
+      if @state.search_focused
+        canvas_fill_rect(c, Rect.new(draw_x + tw + 2, sbox.y + 9, 2, 18), th.accent)
+      end
+    else
+      ph = "Search songs or paste playlist URL...  (Ctrl+K)"
+      canvas_draw_text_ellipsized(c, txt_area.x, ty, txt_area.w, ph, 13, false, th.text_muted)
+      if @state.search_focused
+        canvas_fill_rect(c, Rect.new(txt_area.x, sbox.y + 9, 2, 18), th.accent)
+      end
+    end
+    canvas_pop_clip(c)
+
+    # Songs toggle pill
+    songs_r = Rect.new(sbox.x + sbox.w + 8, r.y + 14, songs_btn_w, 32)
+    songs_id = self.alloc_id()
+    songs_hov = !modal_open and rect_contains(songs_r, inp.mouse_x, inp.mouse_y)
+    if self.button_hit(songs_id, songs_r, inp, modal_open)
+      @state.songs_only = !@state.songs_only
+      @dirty = true
+    end
+    songs_bg = th.surface
+    songs_bdr = th.panel_border
+    songs_fg = th.text_muted
+    if @state.songs_only
+      songs_bg = color_with_alpha(th.accent, 42)
+      songs_bdr = th.accent
+      songs_fg = th.text
+    elsif songs_hov
+      songs_bg = th.surface_hover
+      songs_fg = th.text
+    end
+    canvas_fill_rounded_rect(c, songs_r, 16, songs_bg, 1, songs_bdr)
+    stw = canvas_measure_text_px(c, "Songs", 12, true)
+    canvas_draw_text_px(c, songs_r.x + (songs_r.w - stw) / 2, songs_r.y + (songs_r.h - t12_h) / 2 + 1, "Songs", 12, true, songs_fg)
+
+    # Search accent button
+    sbtn_r = Rect.new(songs_r.x + songs_r.w + 8, r.y + 14, search_btn_w, 32)
+    sbtn_id = self.alloc_id()
+    sbtn_hov = !modal_open and rect_contains(sbtn_r, inp.mouse_x, inp.mouse_y)
+    if self.button_hit(sbtn_id, sbtn_r, inp, modal_open)
+      @trig_search = true
+    end
+    c0 = th.accent
+    c1 = th.accent_end
+    if sbtn_hov
+      c0 = th.accent_hover
+      c1 = color_lerp(th.accent_end, rgb(255, 255, 255), 0.14.to_f32)
+    end
+    canvas_fill_rounded_gradient(c, sbtn_r, 16, c0, c1, true, 0, c0, rgba(255, 255, 255, 70))
+    sbtw = canvas_measure_text_px(c, "Search", 12, true)
+    canvas_draw_text_px(c, sbtn_r.x + (sbtn_r.w - sbtw) / 2, sbtn_r.y + (sbtn_r.h - t12_h) / 2 + 1, "Search", 12, true, th.accent_text)
+  end
+
+  def draw_scrollbar(c: Ptr[Canvas], list_r: Rect, scroll_px: I32, total_h: I32, th: Theme) -> Void
+    if total_h <= list_r.h or list_r.h <= 16
+      return
+    end
+    track_r = Rect.new(list_r.x + list_r.w - 5, list_r.y + 4, 4, list_r.h - 8)
+    canvas_fill_rounded_rect(c, track_r, 2, color_with_alpha(th.panel_border, 90), 0, th.panel_border)
+    thumb_h = (track_r.h * list_r.h) / total_h
+    if thumb_h < 22
+      thumb_h = 22
+    end
+    max_scroll = total_h - list_r.h
+    thumb_y = track_r.y + ((track_r.h - thumb_h) * scroll_px) / max_scroll
+    canvas_fill_rounded_rect(c, Rect.new(track_r.x, thumb_y, 4, thumb_h), 2, color_with_alpha(th.text_muted, 140), 0, th.text_muted)
+  end
+
+  def clamp_scroll(cur: I32, view_h: I32, total_h: I32) -> I32
+    max_s = total_h - view_h
+    if max_s < 0
+      max_s = 0
+    end
+    s = cur
+    if s < 0
+      s = 0
+    elsif s > max_s
+      s = max_s
+    end
+    s
+  end
+
+  def render_library_panel(c: Ptr[Canvas], r: Rect, th: Theme, inp: WinInput, modal_open: Bool) -> Void
+    rad = th.corner_radius
+    if rad < 8
+      rad = 8
+    end
+    canvas_fill_shadow(c, r, rad, 8, 3, th.shadow)
+    canvas_fill_rounded_gradient(c, r, rad, th.panel_header_bg, th.panel_bg, false, 1, th.panel_border, th.panel_highlight)
+
+    pad: I32 = 14
+    # Header row
+    canvas_fill_rounded_gradient(c, Rect.new(r.x + pad, r.y + pad + 2, 4, 16), 2, th.accent, th.accent_end, false, 0, th.accent, rgba(0, 0, 0, 0))
+    canvas_draw_text_px(c, r.x + pad + 11, r.y + pad, "Library", 15, true, th.text)
+
+    ref_r = Rect.new(r.x + r.w - pad - 28, r.y + pad - 4, 28, 28)
+    ref_id = self.alloc_id()
+    ref_hov = !modal_open and rect_contains(ref_r, inp.mouse_x, inp.mouse_y)
+    if self.button_hit(ref_id, ref_r, inp, modal_open)
+      @trig_reload_pl = true
+    end
+    if ref_hov
+      canvas_fill_rounded_rect(c, ref_r, 14, th.surface_hover, 0, th.surface_hover)
+    end
+    icon_refresh(c, ref_r.x + 14, ref_r.y + 14, 7, th.text_muted)
+
+    sep_y = r.y + pad + 28
+    canvas_fill_rect(c, Rect.new(r.x + pad, sep_y, r.w - pad * 2, 1), th.panel_border)
+
+    body = Rect.new(r.x + 8, sep_y + 8, r.w - 16, (r.y + r.h - 10) - (sep_y + 8))
+    canvas_push_clip(c, body)
+
+    if @state.playlists.len == 0
+      # Draw hint wrapped simply across lines
+      hint = @state.playlist_hint
+      if hint.len == 0
+        hint = "No playlists loaded."
+      end
+      words = str.split(hint, ' ')
+      line = ""
+      ly = body.y + 8
+      wi: Usize = 0
+      while wi < words.len
+        cand = words[wi]
+        if line.len > 0
+          cand = "#{line} #{words[wi]}"
+        end
+        if canvas_measure_text_px(c, cand, 12, false) > body.w - 12 and line.len > 0
+          canvas_draw_text_px(c, body.x + 6, ly, line, 12, false, th.text_muted)
+          ly += 18
+          line = words[wi]
+        else
+          line = cand
+        end
+        wi += 1
+      end
+      if line.len > 0
+        canvas_draw_text_px(c, body.x + 6, ly, line, 12, false, th.text_muted)
+      end
+      canvas_pop_clip(c)
+      return
+    end
+
+    row_h: I32 = 50
+    total_h = @state.playlists.len.to_i32 * row_h
+    if !modal_open and rect_contains(body, inp.mouse_x, inp.mouse_y) and inp.scroll_y != 0
+      @state.scroll_playlists += inp.scroll_y * 36
+      @dirty = true
+    end
+    @state.scroll_playlists = self.clamp_scroll(@state.scroll_playlists, body.h, total_h)
+
+    i: Usize = 0
+    while i < @state.playlists.len
+      pl = @state.playlists[i]
+      ry = body.y + i.to_i32 * row_h - @state.scroll_playlists
+      if ry + row_h < body.y or ry > body.y + body.h
+        i += 1
+        next
+      end
+      row_r = Rect.new(body.x + 2, ry + 2, body.w - 10, row_h - 4)
+      row_hov = !modal_open and rect_contains(body, inp.mouse_x, inp.mouse_y) and rect_contains(row_r, inp.mouse_x, inp.mouse_y)
+      is_sel = (pl.id == @state.active_playlist_id) or (i.to_i64 == @state.selected_playlist_idx)
+
+      play_r = Rect.new(row_r.x + row_r.w - 30, row_r.y + (row_r.h - 26) / 2, 26, 26)
+      play_hov = !modal_open and rect_contains(body, inp.mouse_x, inp.mouse_y) and rect_contains(play_r, inp.mouse_x, inp.mouse_y)
+      play_id = self.alloc_id()
+      row_id = self.alloc_id()
+
+      if play_hov and self.button_hit(play_id, play_r, inp, modal_open)
+        @trig_play_pl = i.to_i64
+      elsif !play_hov and row_hov and self.button_hit(row_id, row_r, inp, modal_open)
+        @trig_open_pl = i.to_i64
+      end
+
+      if is_sel
+        canvas_fill_rounded_rect(c, row_r, 8, color_with_alpha(th.accent, 38), 1, color_with_alpha(th.accent, 115))
+      elsif row_hov
+        canvas_fill_rounded_rect(c, row_r, 8, th.surface_hover, 0, th.surface_hover)
+      end
+
+      icon_playlist(c, row_r.x + 16, row_r.y + row_r.h / 2, 8, th.text_muted)
+
+      text_w = row_r.w - 66
+      canvas_draw_text_ellipsized(c, row_r.x + 32, row_r.y + 7, text_w, pl.title, 13, true, th.text)
+      meta = "Click to open"
+      if pl.count >= 0 and pl.author.len > 0
+        meta = "#{pl.count} songs • #{pl.author}"
+      elsif pl.count >= 0
+        meta = "#{pl.count} songs"
+      elsif pl.author.len > 0
+        meta = pl.author
+      end
+      canvas_draw_text_ellipsized(c, row_r.x + 32, row_r.y + 25, text_w, meta, 11, false, th.text_muted)
+
+      if play_hov
+        canvas_fill_rounded_rect(c, play_r, 13, th.accent, 0, th.accent)
+        icon_play(c, play_r.x + 13, play_r.y + 13, 6, th.accent_text)
+      elsif row_hov
+        canvas_fill_rounded_rect(c, play_r, 13, th.surface, 1, th.panel_border)
+        icon_play(c, play_r.x + 13, play_r.y + 13, 6, th.text)
+      end
+
+      i += 1
+    end
+
+    self.draw_scrollbar(c, body, @state.scroll_playlists, total_h, th)
+    canvas_pop_clip(c)
+  end
+
+  def render_results_panel(c: Ptr[Canvas], r: Rect, th: Theme, inp: WinInput, modal_open: Bool) -> Void
+    rad = th.corner_radius
+    if rad < 8
+      rad = 8
+    end
+    canvas_fill_shadow(c, r, rad, 8, 3, th.shadow)
+    canvas_fill_rounded_gradient(c, r, rad, th.panel_header_bg, th.panel_bg, false, 1, th.panel_border, th.panel_highlight)
+
+    pad: I32 = 16
+    play_all_w: I32 = 0
+    if @state.results.len > 0
+      play_all_w = 88
+      pa_r = Rect.new(r.x + r.w - pad - play_all_w, r.y + pad + 4, play_all_w, 32)
+      pa_id = self.alloc_id()
+      pa_hov = !modal_open and rect_contains(pa_r, inp.mouse_x, inp.mouse_y)
+      if self.button_hit(pa_id, pa_r, inp, modal_open)
+        @trig_play_all = true
+      end
+      c0 = th.accent
+      c1 = th.accent_end
+      if pa_hov
+        c0 = th.accent_hover
+      end
+      canvas_fill_rounded_gradient(c, pa_r, 16, c0, c1, true, 0, c0, rgba(255, 255, 255, 70))
+      patw = canvas_measure_text_px(c, "Play All", 12, true)
+      path_h = canvas_text_height_px(c, 12, true)
+      canvas_draw_text_px(c, pa_r.x + (pa_r.w - patw) / 2, pa_r.y + (pa_r.h - path_h) / 2 + 1, "Play All", 12, true, th.accent_text)
+    end
+
+    title_max_w = r.w - pad * 2 - play_all_w - 12
+    canvas_draw_text_ellipsized(c, r.x + pad, r.y + pad - 1, title_max_w, @state.results_heading, 18, true, th.text)
+    canvas_draw_text_ellipsized(c, r.x + pad, r.y + pad + 24, title_max_w, @state.results_subheading, 12, false, th.text_muted)
+
+    sep_y = r.y + pad + 46
+    canvas_fill_rect(c, Rect.new(r.x + pad, sep_y, r.w - pad * 2, 1), th.panel_border)
+
+    body = Rect.new(r.x + 8, sep_y + 8, r.w - 16, (r.y + r.h - 10) - (sep_y + 8))
+    canvas_push_clip(c, body)
+
+    if @state.results.len == 0
+      empty_msg = "Search for songs, artists, or paste a YouTube Music playlist URL."
+      ew = canvas_measure_text_px(c, empty_msg, 13, false)
+      ex = body.x + (body.w - ew) / 2
+      if ex < body.x + 12
+        ex = body.x + 12
+      end
+      ey = body.y + body.h / 2 - 12
+      canvas_draw_text_ellipsized(c, ex, ey, body.w - 24, empty_msg, 13, false, th.text_muted)
+      canvas_pop_clip(c)
+      return
+    end
+
+    row_h: I32 = 56
+    total_h = @state.results.len.to_i32 * row_h
+    if !modal_open and rect_contains(body, inp.mouse_x, inp.mouse_y) and inp.scroll_y != 0
+      @state.scroll_results += inp.scroll_y * 42
+      @dirty = true
+    end
+    @state.scroll_results = self.clamp_scroll(@state.scroll_results, body.h, total_h)
+
+    cur_tr = @ctrl.queue.current_track()
+    cur_id = ""
+    if cur_tr != nil
+      cur_id = cur_tr.id
+    end
+
+    i: Usize = 0
+    while i < @state.results.len
+      tr = @state.results[i]
+      ry = body.y + i.to_i32 * row_h - @state.scroll_results
+      if ry + row_h < body.y or ry > body.y + body.h
+        i += 1
+        next
+      end
+      row_r = Rect.new(body.x + 4, ry + 2, body.w - 14, row_h - 4)
+      row_hov = !modal_open and rect_contains(body, inp.mouse_x, inp.mouse_y) and rect_contains(row_r, inp.mouse_x, inp.mouse_y)
+      is_playing_track = (cur_id.len > 0 and tr.id == cur_id)
+
+      enq_r = Rect.new(row_r.x + row_r.w - 34, row_r.y + (row_r.h - 28) / 2, 28, 28)
+      play_r = Rect.new(enq_r.x - 34, row_r.y + (row_r.h - 28) / 2, 28, 28)
+      enq_hov = !modal_open and rect_contains(body, inp.mouse_x, inp.mouse_y) and rect_contains(enq_r, inp.mouse_x, inp.mouse_y)
+      play_hov = !modal_open and rect_contains(body, inp.mouse_x, inp.mouse_y) and rect_contains(play_r, inp.mouse_x, inp.mouse_y)
+
+      enq_id = self.alloc_id()
+      play_id = self.alloc_id()
+      row_id = self.alloc_id()
+
+      if enq_hov and self.button_hit(enq_id, enq_r, inp, modal_open)
+        @trig_enq_res = i.to_i64
+      elsif play_hov and self.button_hit(play_id, play_r, inp, modal_open)
+        @trig_play_res = i.to_i64
+      elsif !enq_hov and !play_hov and row_hov and self.button_hit(row_id, row_r, inp, modal_open)
+        @trig_play_res = i.to_i64
+      end
+
+      if is_playing_track
+        canvas_fill_rounded_rect(c, row_r, 8, color_with_alpha(th.accent, 34), 1, color_with_alpha(th.accent, 110))
+      elsif row_hov
+        canvas_fill_rounded_rect(c, row_r, 8, th.surface_hover, 0, th.surface_hover)
+      end
+
+      # Track index
+      idx_num = i + 1
+      idx_str = "#{idx_num}"
+      if idx_num < 10
+        idx_str = "0#{idx_num}"
+      end
+      idx_col = th.text_muted
+      if is_playing_track
+        idx_col = th.accent
+      end
+      canvas_draw_text_px(c, row_r.x + 10, row_r.y + 17, idx_str, 12, true, idx_col)
+
+      # Album art 40x40
+      art_r = Rect.new(row_r.x + 36, row_r.y + (row_r.h - 40) / 2, 40, 40)
+      self.draw_art_slot(c, art_r, 6, tr.thumbnail_url, th)
+
+      # Duration right-aligned before buttons
+      dur_s = tr.formatted_duration()
+      dur_w = canvas_measure_text_px(c, dur_s, 12, false)
+      dur_x = play_r.x - 12 - dur_w
+      canvas_draw_text_px(c, dur_x, row_r.y + 17, dur_s, 12, false, th.text_muted)
+
+      # Title + Artist/Album
+      txt_x = art_r.x + art_r.w + 12
+      txt_w = dur_x - 10 - txt_x
+      if txt_w > 20
+        t_col = th.text
+        if is_playing_track
+          t_col = th.accent
+        end
+        canvas_draw_text_ellipsized(c, txt_x, row_r.y + 8, txt_w, tr.title, 14, true, t_col)
+        meta = tr.artist
+        if tr.album.len > 0
+          meta = "#{tr.artist} • #{tr.album}"
+        end
+        canvas_draw_text_ellipsized(c, txt_x, row_r.y + 28, txt_w, meta, 12, false, th.text_muted)
+      end
+
+      # Inline action buttons
+      p_bg = th.surface
+      if play_hov
+        p_bg = th.accent
+      end
+      p_fg = th.text_muted
+      if play_hov
+        p_fg = th.accent_text
+      elsif row_hov
+        p_fg = th.text
+      end
+      if row_hov or play_hov
+        canvas_fill_rounded_rect(c, play_r, 14, p_bg, 0, p_bg)
+        icon_play(c, play_r.x + 14, play_r.y + 14, 6, p_fg)
+      end
+
+      e_bg = th.surface
+      if enq_hov
+        e_bg = th.accent
+      end
+      e_fg = th.text_muted
+      if enq_hov
+        e_fg = th.accent_text
+      elsif row_hov
+        e_fg = th.text
+      end
+      if row_hov or enq_hov
+        canvas_fill_rounded_rect(c, enq_r, 14, e_bg, 0, e_bg)
+      end
+      icon_plus(c, enq_r.x + 14, enq_r.y + 14, 5, e_fg)
+
+      i += 1
+    end
+
+    self.draw_scrollbar(c, body, @state.scroll_results, total_h, th)
+    canvas_pop_clip(c)
+  end
+
+  def render_queue_panel(c: Ptr[Canvas], r: Rect, th: Theme, inp: WinInput, modal_open: Bool) -> Void
+    rad = th.corner_radius
+    if rad < 8
+      rad = 8
+    end
+    canvas_fill_shadow(c, r, rad, 8, 3, th.shadow)
+    canvas_fill_rounded_gradient(c, r, rad, th.panel_header_bg, th.panel_bg, false, 1, th.panel_border, th.panel_highlight)
+
+    pad: I32 = 14
+    canvas_fill_rounded_gradient(c, Rect.new(r.x + pad, r.y + pad + 2, 4, 16), 2, th.accent_end, th.accent, false, 0, th.accent, rgba(0, 0, 0, 0))
+    canvas_draw_text_px(c, r.x + pad + 11, r.y + pad, "Up next", 15, true, th.text)
+
+    clr_r = Rect.new(r.x + r.w - pad - 56, r.y + pad - 3, 56, 26)
+    clr_id = self.alloc_id()
+    clr_hov = !modal_open and rect_contains(clr_r, inp.mouse_x, inp.mouse_y)
+    if self.button_hit(clr_id, clr_r, inp, modal_open)
+      @trig_clear_q = true
+    end
+    clr_bg = th.surface
+    clr_bdr = th.panel_border
+    if clr_hov
+      clr_bg = th.surface_hover
+      clr_bdr = th.accent
+    end
+    canvas_fill_rounded_rect(c, clr_r, 13, clr_bg, 1, clr_bdr)
+    ctw = canvas_measure_text_px(c, "Clear", 12, true)
+    cth = canvas_text_height_px(c, 12, true)
+    canvas_draw_text_px(c, clr_r.x + (clr_r.w - ctw) / 2, clr_r.y + (clr_r.h - cth) / 2 + 1, "Clear", 12, true, th.text)
+
+    sep_y = r.y + pad + 28
+    canvas_fill_rect(c, Rect.new(r.x + pad, sep_y, r.w - pad * 2, 1), th.panel_border)
+
+    body = Rect.new(r.x + 8, sep_y + 8, r.w - 16, (r.y + r.h - 10) - (sep_y + 8))
+    canvas_push_clip(c, body)
+
+    if @state.queue_tracks.len == 0
+      msg = "Queue is empty"
+      mw = canvas_measure_text_px(c, msg, 13, false)
+      canvas_draw_text_px(c, body.x + (body.w - mw) / 2, body.y + body.h / 2 - 8, msg, 13, false, th.text_muted)
+      canvas_pop_clip(c)
+      return
+    end
+
+    row_h: I32 = 50
+    total_h = @state.queue_tracks.len.to_i32 * row_h
+    if !modal_open and rect_contains(body, inp.mouse_x, inp.mouse_y) and inp.scroll_y != 0
+      @state.scroll_queue += inp.scroll_y * 36
+      @dirty = true
+    end
+    @state.scroll_queue = self.clamp_scroll(@state.scroll_queue, body.h, total_h)
+
+    i: Usize = 0
+    while i < @state.queue_tracks.len
+      tr = @state.queue_tracks[i]
+      ry = body.y + i.to_i32 * row_h - @state.scroll_queue
+      if ry + row_h < body.y or ry > body.y + body.h
+        i += 1
+        next
+      end
+      row_r = Rect.new(body.x + 2, ry + 2, body.w - 10, row_h - 4)
+      row_hov = !modal_open and rect_contains(body, inp.mouse_x, inp.mouse_y) and rect_contains(row_r, inp.mouse_x, inp.mouse_y)
+      is_active = (i.to_i64 == @state.queue_index)
+
+      rem_r = Rect.new(row_r.x + row_r.w - 28, row_r.y + (row_r.h - 24) / 2, 24, 24)
+      rem_hov = !modal_open and rect_contains(body, inp.mouse_x, inp.mouse_y) and rect_contains(rem_r, inp.mouse_x, inp.mouse_y)
+      rem_id = self.alloc_id()
+      row_id = self.alloc_id()
+
+      if rem_hov and self.button_hit(rem_id, rem_r, inp, modal_open)
+        @trig_rem_q = i.to_i64
+      elsif !rem_hov and row_hov and self.button_hit(row_id, row_r, inp, modal_open)
+        @trig_play_q = i.to_i64
+      end
+
+      if is_active
+        canvas_fill_rounded_rect(c, row_r, 8, color_with_alpha(th.accent, 40), 1, color_with_alpha(th.accent, 120))
+      elsif row_hov
+        canvas_fill_rounded_rect(c, row_r, 8, th.surface_hover, 0, th.surface_hover)
+      end
+
+      art_r = Rect.new(row_r.x + 6, row_r.y + (row_r.h - 34) / 2, 34, 34)
+      self.draw_art_slot(c, art_r, 5, tr.thumbnail_url, th)
+
+      txt_x = art_r.x + art_r.w + 8
+      txt_w = rem_r.x - 6 - txt_x
+      if txt_w > 16
+        t_lbl = "#{i + 1}. #{tr.title}"
+        t_col = th.text
+        if is_active
+          t_lbl = tr.title
+          t_col = th.accent
+          icon_play(c, txt_x + 4, row_r.y + 13, 4, th.accent)
+          canvas_draw_text_ellipsized(c, txt_x + 12, row_r.y + 6, txt_w - 12, t_lbl, 13, true, t_col)
+        else
+          canvas_draw_text_ellipsized(c, txt_x, row_r.y + 6, txt_w, t_lbl, 13, true, t_col)
+        end
+        meta = "#{tr.artist} • #{tr.formatted_duration()}"
+        canvas_draw_text_ellipsized(c, txt_x, row_r.y + 24, txt_w, meta, 11, false, th.text_muted)
+      end
+
+      if rem_hov
+        canvas_fill_rounded_rect(c, rem_r, 12, color_with_alpha(th.danger, 45), 0, th.danger)
+        icon_close(c, rem_r.x + 12, rem_r.y + 12, 4, th.danger)
+      elsif row_hov
+        icon_close(c, rem_r.x + 12, rem_r.y + 12, 4, th.text_muted)
+      end
+
+      i += 1
+    end
+
+    self.draw_scrollbar(c, body, @state.scroll_queue, total_h, th)
+    canvas_pop_clip(c)
+  end
+
+  def render_player_bar(c: Ptr[Canvas], r: Rect, th: Theme, inp: WinInput, modal_open: Bool) -> Void
+    rad: I32 = 16
+    if th.corner_radius < rad
+      rad = th.corner_radius + 6
+    end
+    canvas_fill_shadow(c, r, rad, 10, 4, th.shadow)
+    canvas_fill_rounded_gradient(c, r, rad, th.panel_header_bg, th.panel_bg, false, 1, th.panel_border, th.panel_highlight)
+
+    # Left: Now Playing artwork + title + artist
+    left_w: I32 = 260
+    if r.w < 960
+      left_w = 210
+    end
+    art_r = Rect.new(r.x + 14, r.y + (r.h - 56) / 2, 56, 56)
+    if @state.play_state == PlaybackState.playing
+      canvas_fill_rounded_rect(c, Rect.new(art_r.x - 2, art_r.y - 2, art_r.w + 4, art_r.h + 4), 10, color_with_alpha(th.accent, 80), 0, th.accent)
+    end
+    self.draw_art_slot(c, art_r, 8, @state.now_thumb_url, th)
+
+    info_x = art_r.x + art_r.w + 12
+    info_w = (r.x + left_w) - info_x
+    if info_w > 30
+      canvas_draw_text_ellipsized(c, info_x, r.y + 22, info_w, @state.now_title, 14, true, th.text)
+      canvas_draw_text_ellipsized(c, info_x, r.y + 44, info_w, @state.now_artist, 12, false, th.text_muted)
+    end
+
+    # Right: Mute + Volume slider + Viz mode pill
+    right_w: I32 = 264
+    right_x = r.x + r.w - right_w - 14
+
+    viz_lbl = "Wave"
+    if @state.viz_mode == 1
+      viz_lbl = "Wave+"
+    elsif @state.viz_mode == 2
+      viz_lbl = "Wave: Off"
+    end
+    viz_tw = canvas_measure_text_px(c, viz_lbl, 12, true)
+    viz_w = viz_tw + 20
+    if viz_w < 64
+      viz_w = 64
+    end
+    viz_r = Rect.new(r.x + r.w - 14 - viz_w, r.y + (r.h - 30) / 2, viz_w, 30)
+    viz_id = self.alloc_id()
+    viz_hov = !modal_open and rect_contains(viz_r, inp.mouse_x, inp.mouse_y)
+    if self.button_hit(viz_id, viz_r, inp, modal_open)
+      @trig_viz = true
+    end
+    viz_bg = th.surface
+    viz_bdr = th.panel_border
+    if @state.viz_mode != 2
+      viz_bg = color_with_alpha(th.accent, 34)
+      viz_bdr = color_with_alpha(th.accent, 110)
+    elsif viz_hov
+      viz_bg = th.surface_hover
+      viz_bdr = th.accent
+    end
+    canvas_fill_rounded_rect(c, viz_r, 15, viz_bg, 1, viz_bdr)
+    t12_h = canvas_text_height_px(c, 12, true)
+    canvas_draw_text_px(c, viz_r.x + (viz_r.w - viz_tw) / 2, viz_r.y + (viz_r.h - t12_h) / 2 + 1, viz_lbl, 12, true, th.text)
+
+    vol_w: I32 = 104
+    vol_track = Rect.new(viz_r.x - 12 - vol_w, r.y + r.h / 2 - 3, vol_w, 6)
+    vol_hit = Rect.new(vol_track.x - 6, vol_track.y - 10, vol_track.w + 12, 26)
+    vol_id = self.alloc_id()
+    vol_hov = !modal_open and rect_contains(vol_hit, inp.mouse_x, inp.mouse_y)
+    if vol_hov or @state.dragging_vol
+      @cursor_hint = CursorShape.pointer
+    end
+    if vol_hov and inp.mouse_pressed
+      @state.active_widget_id = vol_id
+      @state.dragging_vol = true
+    end
+    if @state.dragging_vol and inp.mouse_down and vol_track.w > 0
+      vt = (inp.mouse_x - vol_track.x).to_f64 / vol_track.w.to_f64
+      if vt < 0.0
+        vt = 0.0
+      elsif vt > 1.0
+        vt = 1.0
+      end
+      @trig_vol_target = vt * 100.0
+    end
+    if inp.mouse_released
+      @state.dragging_vol = false
+    end
+
+    canvas_fill_rounded_rect(c, vol_track, 3, th.input_bg, 1, th.panel_border)
+    v_frac = (@state.volume_pct / 100.0).to_f32
+    if v_frac < 0.0.to_f32
+      v_frac = 0.0.to_f32
+    elsif v_frac > 1.0.to_f32
+      v_frac = 1.0.to_f32
+    end
+    v_fill_w = (vol_track.w.to_f32 * v_frac + 0.5.to_f32).to_i32
+    if v_fill_w > 0
+      canvas_fill_rounded_gradient(c, Rect.new(vol_track.x, vol_track.y, v_fill_w, vol_track.h), 3, th.accent, th.accent_end, true, 0, th.accent, rgba(255, 255, 255, 45))
+    end
+    if vol_hov or @state.dragging_vol
+      canvas_fill_circle(c, vol_track.x + v_fill_w, vol_track.y + 3, 7, th.text)
+      canvas_fill_circle(c, vol_track.x + v_fill_w, vol_track.y + 3, 4, th.accent)
+    else
+      canvas_fill_circle(c, vol_track.x + v_fill_w, vol_track.y + 3, 5, th.text)
+    end
+
+    mute_r = Rect.new(vol_track.x - 36, r.y + (r.h - 28) / 2, 28, 28)
+    mute_id = self.alloc_id()
+    mute_hov = !modal_open and rect_contains(mute_r, inp.mouse_x, inp.mouse_y)
+    if self.button_hit(mute_id, mute_r, inp, modal_open)
+      @trig_mute = true
+    end
+    if mute_hov
+      canvas_fill_rounded_rect(c, mute_r, 14, th.surface_hover, 0, th.surface_hover)
+    end
+    icon_volume(c, mute_r.x + 14, mute_r.y + 14, 10, @state.muted or @state.volume_pct <= 0.0, th.text)
+
+    # Center: Transport buttons + Seek bar
+    center_x = r.x + left_w + 14
+    center_w = (right_x - 14) - center_x
+    if center_w < 220
+      center_w = 220
+    end
+    cx = center_x + center_w / 2
+
+    # Play/Pause circle button (42x42)
+    pp_r = Rect.new(cx - 21, r.y + 10, 42, 42)
+    pp_id = self.alloc_id()
+    pp_hov = !modal_open and rect_contains(pp_r, inp.mouse_x, inp.mouse_y)
+    if self.button_hit(pp_id, pp_r, inp, modal_open)
+      @trig_play_pause = true
+    end
+    pp_c0 = th.accent
+    pp_c1 = th.accent_end
+    if pp_hov
+      pp_c0 = th.accent_hover
+    end
+    canvas_fill_rounded_gradient(c, pp_r, 21, pp_c0, pp_c1, true, 0, pp_c0, rgba(255, 255, 255, 70))
+    if @state.play_state == PlaybackState.playing
+      icon_pause(c, pp_r.x + 21, pp_r.y + 21, 10, th.accent_text)
+    else
+      icon_play(c, pp_r.x + 21, pp_r.y + 21, 10, th.accent_text)
+    end
+
+    # Prev & Next buttons
+    prev_r = Rect.new(pp_r.x - 40, r.y + 16, 30, 30)
+    prev_id = self.alloc_id()
+    prev_hov = !modal_open and rect_contains(prev_r, inp.mouse_x, inp.mouse_y)
+    if self.button_hit(prev_id, prev_r, inp, modal_open)
+      @trig_prev = true
+    end
+    if prev_hov
+      canvas_fill_rounded_rect(c, prev_r, 15, th.surface_hover, 0, th.surface_hover)
+    end
+    icon_prev(c, prev_r.x + 15, prev_r.y + 15, 8, th.text)
+
+    next_r = Rect.new(pp_r.x + pp_r.w + 10, r.y + 16, 30, 30)
+    next_id = self.alloc_id()
+    next_hov = !modal_open and rect_contains(next_r, inp.mouse_x, inp.mouse_y)
+    if self.button_hit(next_id, next_r, inp, modal_open)
+      @trig_next = true
+    end
+    if next_hov
+      canvas_fill_rounded_rect(c, next_r, 15, th.surface_hover, 0, th.surface_hover)
+    end
+    icon_next(c, next_r.x + 15, next_r.y + 15, 8, th.text)
+
+    # Shuffle pill (left of Prev)
+    shuf_lbl = "Shuffle"
+    if @state.shuffle_on
+      shuf_lbl = "Shuffled"
+    end
+    shuf_w = canvas_measure_text_px(c, shuf_lbl, 11, true) + 20
+    shuf_r = Rect.new(prev_r.x - 10 - shuf_w, r.y + 18, shuf_w, 26)
+    shuf_id = self.alloc_id()
+    shuf_hov = !modal_open and rect_contains(shuf_r, inp.mouse_x, inp.mouse_y)
+    if self.button_hit(shuf_id, shuf_r, inp, modal_open)
+      @trig_shuffle = true
+    end
+    shuf_bg = th.surface
+    shuf_bdr = th.panel_border
+    if @state.shuffle_on
+      shuf_bg = color_with_alpha(th.accent, 42)
+      shuf_bdr = th.accent
+    elsif shuf_hov
+      shuf_bg = th.surface_hover
+    end
+    canvas_fill_rounded_rect(c, shuf_r, 13, shuf_bg, 1, shuf_bdr)
+    stw = canvas_measure_text_px(c, shuf_lbl, 11, true)
+    sth = canvas_text_height_px(c, 11, true)
+    canvas_draw_text_px(c, shuf_r.x + (shuf_r.w - stw) / 2, shuf_r.y + (shuf_r.h - sth) / 2 + 1, shuf_lbl, 11, true, th.text)
+
+    # Repeat pill (right of Next)
+    rep_lbl = "Repeat"
+    if @state.repeat_mode == RepeatMode.all
+      rep_lbl = "Repeat: All"
+    elsif @state.repeat_mode == RepeatMode.one
+      rep_lbl = "Repeat: One"
+    end
+    rep_w = canvas_measure_text_px(c, rep_lbl, 11, true) + 20
+    rep_r = Rect.new(next_r.x + next_r.w + 10, r.y + 18, rep_w, 26)
+    rep_id = self.alloc_id()
+    rep_hov = !modal_open and rect_contains(rep_r, inp.mouse_x, inp.mouse_y)
+    if self.button_hit(rep_id, rep_r, inp, modal_open)
+      @trig_repeat = true
+    end
+    rep_bg = th.surface
+    rep_bdr = th.panel_border
+    if @state.repeat_mode != RepeatMode.none
+      rep_bg = color_with_alpha(th.accent, 42)
+      rep_bdr = th.accent
+    elsif rep_hov
+      rep_bg = th.surface_hover
+    end
+    canvas_fill_rounded_rect(c, rep_r, 13, rep_bg, 1, rep_bdr)
+    rtw = canvas_measure_text_px(c, rep_lbl, 11, true)
+    canvas_draw_text_px(c, rep_r.x + (rep_r.w - rtw) / 2, rep_r.y + (rep_r.h - sth) / 2 + 1, rep_lbl, 11, true, th.text)
+
+    # Seek bar row
+    el_sec = @state.elapsed_sec
+    if @state.dragging_seek
+      el_sec = @state.seek_preview_sec
+    end
+    el_str = "0:00"
+    if el_sec > 0.0
+      el_str = format_duration(el_sec.to_i64)
+    end
+    dur_str = "0:00"
+    if @state.duration_sec > 0.0
+      dur_str = format_duration(@state.duration_sec.to_i64)
+    end
+    el_w = canvas_measure_text_px(c, el_str, 12, false)
+    dur_w = canvas_measure_text_px(c, dur_str, 12, false)
+    if el_w < 34
+      el_w = 34
+    end
+    if dur_w < 34
+      dur_w = 34
+    end
+    seek_y = r.y + 62
+    canvas_draw_text_px(c, center_x, seek_y, el_str, 12, false, th.text_muted)
+    canvas_draw_text_px(c, center_x + center_w - dur_w, seek_y, dur_str, 12, false, th.text_muted)
+
+    seek_track = Rect.new(center_x + el_w + 10, seek_y + 5, center_w - el_w - dur_w - 20, 6)
+    seek_hit = Rect.new(seek_track.x - 6, seek_track.y - 9, seek_track.w + 12, 24)
+    seek_id = self.alloc_id()
+    seek_hov = !modal_open and rect_contains(seek_hit, inp.mouse_x, inp.mouse_y)
+    if (seek_hov or @state.dragging_seek) and @state.duration_sec > 0.0
+      @cursor_hint = CursorShape.pointer
+    end
+    if seek_hov and inp.mouse_pressed and @state.duration_sec > 0.0
+      @state.active_widget_id = seek_id
+      @state.dragging_seek = true
+    end
+    if @state.dragging_seek and inp.mouse_down and seek_track.w > 0 and @state.duration_sec > 0.0
+      st = (inp.mouse_x - seek_track.x).to_f64 / seek_track.w.to_f64
+      if st < 0.0
+        st = 0.0
+      elsif st > 1.0
+        st = 1.0
+      end
+      @state.seek_preview_sec = st * @state.duration_sec
+    end
+    if @state.dragging_seek and inp.mouse_released
+      @state.dragging_seek = false
+      if @state.duration_sec > 0.0
+        @trig_seek_target = @state.seek_preview_sec
+        @state.elapsed_sec = @state.seek_preview_sec
+      end
+    end
+
+    canvas_fill_rounded_rect(c, seek_track, 3, th.input_bg, 1, th.panel_border)
+    s_frac: F32 = 0.0.to_f32
+    if @state.duration_sec > 0.0
+      s_frac = (el_sec / @state.duration_sec).to_f32
+      if s_frac < 0.0.to_f32
+        s_frac = 0.0.to_f32
+      elsif s_frac > 1.0.to_f32
+        s_frac = 1.0.to_f32
+      end
+    end
+    s_fill_w = (seek_track.w.to_f32 * s_frac + 0.5.to_f32).to_i32
+    if s_fill_w > 0
+      canvas_fill_rounded_gradient(c, Rect.new(seek_track.x, seek_track.y, s_fill_w, seek_track.h), 3, th.accent, th.accent_end, true, 0, th.accent, rgba(255, 255, 255, 45))
+    end
+    if @state.duration_sec > 0.0
+      if seek_hov or @state.dragging_seek
+        canvas_fill_circle(c, seek_track.x + s_fill_w, seek_track.y + 3, 8, color_with_alpha(th.accent, 80))
+        canvas_fill_circle(c, seek_track.x + s_fill_w, seek_track.y + 3, 6, th.text)
+        canvas_fill_circle(c, seek_track.x + s_fill_w, seek_track.y + 3, 3, th.accent)
+      else
+        canvas_fill_circle(c, seek_track.x + s_fill_w, seek_track.y + 3, 5, th.text)
+      end
+    end
+  end
+
+  def render_help_modal(c: Ptr[Canvas], w: I32, h: I32, th: Theme, inp: WinInput) -> Void
+    canvas_fill_rect(c, Rect.new(0, 0, w, h), rgba(0, 0, 0, 155))
+    mw: I32 = 410
+    mh: I32 = 380
+    card = Rect.new((w - mw) / 2, (h - mh) / 2, mw, mh)
+    canvas_fill_shadow(c, card, 14, 16, 6, rgba(0, 0, 0, 160))
+    canvas_fill_rounded_gradient(c, card, 14, th.panel_header_bg, th.panel_bg, false, 1, th.panel_border, th.panel_highlight)
+
+    canvas_draw_text_px(c, card.x + 22, card.y + 18, "YTHC Keyboard Shortcuts", 17, true, th.text)
+
+    close_r = Rect.new(card.x + card.w - 42, card.y + 14, 28, 28)
+    close_id = self.alloc_id()
+    close_hov = rect_contains(close_r, inp.mouse_x, inp.mouse_y)
+    if self.button_hit(close_id, close_r, inp, false)
+      @state.show_help_modal = false
+      @dirty = true
+    end
+    if close_hov
+      canvas_fill_rounded_rect(c, close_r, 14, th.surface_hover, 0, th.surface_hover)
+    end
+    icon_close(c, close_r.x + 14, close_r.y + 14, 5, th.text)
+
+    canvas_fill_rect(c, Rect.new(card.x + 20, card.y + 50, card.w - 40, 1), th.panel_border)
+
+    keys = Array[String].new()
+    descs = Array[String].new()
+    keys.push("Ctrl+K  or  /")
+    descs.push("Focus search bar")
+    keys.push("Escape")
+    descs.push("Leave search or close dialog")
+    keys.push("Space")
+    descs.push("Play / Pause")
+    keys.push("N  /  P")
+    descs.push("Next / Previous track")
+    keys.push("S")
+    descs.push("Toggle shuffle")
+    keys.push("R")
+    descs.push("Cycle repeat mode")
+    keys.push("M")
+    descs.push("Mute / Unmute")
+    keys.push("V")
+    descs.push("Cycle audio visualizer")
+    keys.push("?  or  F1")
+    descs.push("Show / Hide shortcuts")
+    keys.push("Ctrl+Q")
+    descs.push("Quit YTHC")
+
+    y = card.y + 66
+    i: Usize = 0
+    while i < keys.len
+      badge_r = Rect.new(card.x + 22, y, 126, 24)
+      canvas_fill_rounded_rect(c, badge_r, 6, th.input_bg, 1, th.panel_border)
+      kw = canvas_measure_text_px(c, keys[i], 12, true)
+      kh = canvas_text_height_px(c, 12, true)
+      canvas_draw_text_px(c, badge_r.x + (badge_r.w - kw) / 2, badge_r.y + (badge_r.h - kh) / 2 + 1, keys[i], 12, true, th.accent)
+      canvas_draw_text_px(c, card.x + 164, y + 4, descs[i], 13, false, th.text)
+      y += 30
+      i += 1
+    end
+  end
+
+  def render_signin_modal(c: Ptr[Canvas], w: I32, h: I32, th: Theme, inp: WinInput) -> Void
+    canvas_fill_rect(c, Rect.new(0, 0, w, h), rgba(0, 0, 0, 155))
+    mw: I32 = 460
+    mh: I32 = 250
+    card = Rect.new((w - mw) / 2, (h - mh) / 2, mw, mh)
+    canvas_fill_shadow(c, card, 14, 16, 6, rgba(0, 0, 0, 160))
+    canvas_fill_rounded_gradient(c, card, 14, th.panel_header_bg, th.panel_bg, false, 1, th.panel_border, th.panel_highlight)
+
+    canvas_draw_text_px(c, card.x + 22, card.y + 18, "Sign in to YouTube Music", 17, true, th.text)
+    canvas_draw_text_px(c, card.x + 22, card.y + 50, "Enter this code on Google's verification page in your browser:", 13, false, th.text_muted)
+
+    code_box = Rect.new(card.x + 22, card.y + 82, card.w - 44, 54)
+    canvas_fill_rounded_rect(c, code_box, 10, th.input_bg, 1, color_with_alpha(th.accent, 140))
+    cw = canvas_measure_text_px(c, @state.signin_code, 24, true)
+    ch = canvas_text_height_px(c, 24, true)
+    canvas_draw_text_px(c, code_box.x + (code_box.w - cw) / 2, code_box.y + (code_box.h - ch) / 2 + 1, @state.signin_code, 24, true, th.accent)
+
+    canvas_draw_text_ellipsized(c, card.x + 22, card.y + 150, card.w - 44, @state.signin_url, 12, false, th.text_muted)
+
+    open_r = Rect.new(card.x + card.w - 22 - 134, card.y + card.h - 52, 134, 34)
+    open_id = self.alloc_id()
+    open_hov = rect_contains(open_r, inp.mouse_x, inp.mouse_y)
+    if self.button_hit(open_id, open_r, inp, false)
+      @trig_open_browser = true
+    end
+    oc0 = th.accent
+    if open_hov
+      oc0 = th.accent_hover
+    end
+    canvas_fill_rounded_gradient(c, open_r, 17, oc0, th.accent_end, true, 0, oc0, rgba(255, 255, 255, 70))
+    otw = canvas_measure_text_px(c, "Open browser", 12, true)
+    oth = canvas_text_height_px(c, 12, true)
+    canvas_draw_text_px(c, open_r.x + (open_r.w - otw) / 2, open_r.y + (open_r.h - oth) / 2 + 1, "Open browser", 12, true, th.accent_text)
+
+    can_r = Rect.new(open_r.x - 10 - 88, card.y + card.h - 52, 88, 34)
+    can_id = self.alloc_id()
+    can_hov = rect_contains(can_r, inp.mouse_x, inp.mouse_y)
+    if self.button_hit(can_id, can_r, inp, false)
+      @trig_cancel_signin = true
+    end
+    cbg = th.surface
+    if can_hov
+      cbg = th.surface_hover
+    end
+    canvas_fill_rounded_rect(c, can_r, 17, cbg, 1, th.panel_border)
+    ctw = canvas_measure_text_px(c, "Cancel", 12, true)
+    canvas_draw_text_px(c, can_r.x + (can_r.w - ctw) / 2, can_r.y + (can_r.h - oth) / 2 + 1, "Cancel", 12, true, th.text)
+  end
+
+  def apply_triggers() -> Void
+    if @trig_search
+      self.trigger_search()
+    end
+    if @trig_account
+      st = @ctrl.account_state()
+      if st == AccountState.signed_in
+        @ctrl.sign_out()
+      elsif st == AccountState.waiting
+        @ctrl.cancel_sign_in()
+        @state.show_signin_modal = false
+        @state.status_text = "Sign in cancelled"
+      else
+        @state.status_text = "Starting sign in..."
+        @ctrl.start_sign_in()
+      end
+      @dirty = true
+    end
+    if @trig_reload_pl
+      @ctrl.load_playlists_async()
+    end
+    if @trig_open_pl >= 0 and @trig_open_pl < @state.playlists.len.to_i64
+      idx = @trig_open_pl.to_usize
+      pl = @state.playlists[idx]
+      @state.selected_playlist_idx = @trig_open_pl
+      if pl.id != @state.active_playlist_id
+        @state.active_playlist_id = pl.id
+        @state.results_heading = pl.title
+        @state.results_subheading = "Loading songs..."
+        @state.status_text = "Loading playlist..."
+        @ctrl.open_playlist_async(pl)
+      end
+      @dirty = true
+    end
+    if @trig_play_pl >= 0 and @trig_play_pl < @state.playlists.len.to_i64
+      @ctrl.play_playlist_async(@state.playlists[@trig_play_pl.to_usize])
+    end
+    if @trig_play_all and @state.results.len > 0
+      @ctrl.play_tracks(@state.results, 0)
+    end
+    if @trig_play_res >= 0 and @trig_play_res < @state.results.len.to_i64
+      if @state.active_playlist_id.len > 0
+        @ctrl.play_tracks(@state.results, @trig_play_res)
+      else
+        @ctrl.play_track(@state.results[@trig_play_res.to_usize])
+      end
+    end
+    if @trig_enq_res >= 0 and @trig_enq_res < @state.results.len.to_i64
+      @ctrl.enqueue_track(@state.results[@trig_enq_res.to_usize])
+    end
+    if @trig_clear_q
+      @ctrl.clear_queue()
+    end
+    if @trig_play_q >= 0
+      @ctrl.play_queue_index(@trig_play_q)
+    end
+    if @trig_rem_q >= 0
+      @ctrl.remove_queue_index(@trig_rem_q)
+    end
+    if @trig_prev
+      @ctrl.previous_track()
+    end
+    if @trig_play_pause
+      @ctrl.toggle_pause()
+    end
+    if @trig_next
+      @ctrl.next_track(true)
+    end
+    if @trig_shuffle
+      _ = @ctrl.toggle_shuffle()
+    end
+    if @trig_repeat
+      _ = @ctrl.cycle_repeat_mode()
+    end
+    if @trig_mute
+      self.toggle_mute()
+    end
+    if @trig_viz
+      self.cycle_viz_mode()
+    end
+    if @trig_help
+      @state.show_help_modal = !@state.show_help_modal
+      @dirty = true
+    end
+    if @trig_open_browser and @state.signin_url.len > 0
+      @ctrl.open_sign_in_page(@state.signin_url)
+    end
+    if @trig_cancel_signin
+      @ctrl.cancel_sign_in()
+      @state.show_signin_modal = false
+      @state.status_text = "Sign in cancelled"
+      @dirty = true
+    end
+    if @trig_seek_target >= 0.0
+      @ctrl.seek(@trig_seek_target)
+    end
+    if @trig_vol_target >= 0.0
+      v = @trig_vol_target
+      @state.volume_pct = v
+      @state.muted = (v <= 0.0)
+      if v > 0.0
+        @state.unmuted_volume = v
+      end
+      @ctrl.set_volume(v)
+      @dirty = true
+    end
+  end
+
+  def render_frame(c: Ptr[Canvas], inp: WinInput) -> Void
+    @next_id = 1
+    @cursor_hint = CursorShape.default
+    self.reset_triggers()
+
+    th = @theme_mgr.theme
+    canvas_clear_gradient(c, th.bg, th.bg_bottom)
+
+    viz_visible = (@state.viz_mode == 1) or (@state.viz_mode == 0 and @state.play_state == PlaybackState.playing)
+    viz_expanded = (@state.viz_mode == 1)
+    layout = compute_ui_layout(c.width, c.height, viz_visible, viz_expanded)
+    modal_open = @state.show_help_modal or @state.show_signin_modal
+
+    self.render_header(c, layout.header, th, inp, modal_open)
+    self.render_library_panel(c, layout.library_panel, th, inp, modal_open)
+    self.render_results_panel(c, layout.results_panel, th, inp, modal_open)
+    self.render_queue_panel(c, layout.queue_panel, th, inp, modal_open)
+
+    if viz_visible and layout.viz_rect.h > 0
+      if @state.play_state != PlaybackState.playing
+        @visualizer.decay_frame()
+      end
+      snap = @visualizer.snapshot()
+      render_visualizer_stage(c, layout.viz_rect, th, snap, viz_expanded)
+    end
+
+    self.render_player_bar(c, layout.player_bar, th, inp, modal_open)
+
+    if @state.show_signin_modal
+      self.render_signin_modal(c, c.width, c.height, th, inp)
+    elsif @state.show_help_modal
+      self.render_help_modal(c, c.width, c.height, th, inp)
+    end
+
+    if inp.mouse_released
+      @state.active_widget_id = 0
+    end
+    self.apply_triggers()
+  end
+
+  def run(requested: DisplayBackend = DisplayBackend.auto) -> I32
+    fe = font_engine_empty()
+    _ = font_engine_init(&fe)
+    defer font_engine_close(&fe)
+
+    @theme_mgr.start()
+    defer @theme_mgr.stop()
+
+    @ctrl.start()
+    defer @ctrl.shutdown()
+    defer @visualizer.stop()
+    defer @art_cache.clear_bitmaps()
+
+    warn = @ctrl.auth_warning()
+    if warn.len > 0
+      @state.status_text = warn
+    end
+
+    if @ctrl.account_state() == AccountState.signed_in
+      @state.playlist_hint = "Loading playlists..."
+      @ctrl.load_playlists_async()
+    end
+
+    if @initial_query.len > 0
+      @state.search_text = @initial_query
+      self.trigger_search()
+    end
+
+    win = window_empty()
+    if !window_open(&win, platform.app_name.cstr, platform.app_id.cstr, 1180, 740, requested)
+      puts("ythc: no Wayland or X11/XWayland display available (try --headless /tmp/ythc.ppm)")
+      return 1
+    end
+    defer window_close(&win)
+
+    while !window_is_closed(&win) and !@state.should_quit
+      if @theme_mgr.poll()
+        @dirty = true
+      end
+      @ctrl.pump_mpris()
+      self.drain_events()
+
+      inp = window_input(&win)
+      self.handle_keyboard(inp)
+      if @state.should_quit
+        break
+      end
+
+      viz_animating = (@state.viz_mode == 1) or (@state.viz_mode == 0 and @state.play_state == PlaybackState.playing)
+      has_mouse_activity = inp.mouse_pressed or inp.mouse_released or inp.mouse_down or inp.scroll_y != 0
+      if window_needs_redraw(&win) or @dirty or viz_animating or has_mouse_activity
+        pb = window_pixel_buffer(&win)
+        px_opt = pb.pixels
+        if px_opt != nil
+          c = canvas_init(px_opt, pb.width, pb.height)
+          canvas_set_font(&c, &fe)
+          self.render_frame(&c, inp)
+          window_set_cursor(&win, @cursor_hint)
+          _ = window_present(&win)
+          @dirty = false
+        end
+      end
+
+      window_begin_frame_input(&win)
+      wait_ms: I32 = 16
+      if viz_animating
+        wait_ms = 12
+      end
+      _ = window_pump_events(&win, wait_ms)
+    end
+    0
+  end
+end
+
+extern "C" def ui_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def ui_free(ptr: Ptr[U8]?) -> Void = "free"
+
+def render_headless_preview(out_path: String, w: I32 = 1180, h: I32 = 740) -> Bool
+  raw = ui_calloc((w * h).to_usize, 4)
+  if raw == nil
+    return false
+  end
+  defer ui_free(raw)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  ctrl = Controller.new(nil, nil, nil, nil, nil, false, nil, nil)
+  app = YthcUi.new(ctrl, "")
+  app.theme_mgr.reload_theme()
+  app.state.viz_mode = 1
+  app.state.play_state = PlaybackState.playing
+  app.state.status_text = "Playing"
+  app.state.results_heading = "Search Results"
+  app.state.results_subheading = "3 tracks"
+  app.state.now_title = "Midnight City"
+  app.state.now_artist = "M83"
+  app.state.elapsed_sec = 92.0
+  app.state.duration_sec = 243.0
+
+  pls = Array[Playlist].new()
+  pls.push(Playlist.new("PL1", "Synthwave Drive", 24, "Library"))
+  pls.push(Playlist.new("PL2", "Late Night Focus", 18, "Library"))
+  app.state.playlists = pls
+  app.state.playlist_hint = ""
+
+  tracks = Array[Track].new()
+  tracks.push(Track.new("vid111111", "Midnight City", "M83", "Hurry Up, We're Dreaming", 243))
+  tracks.push(Track.new("vid222222", "Veridis Quo", "Daft Punk", "Discovery", 345))
+  tracks.push(Track.new("vid333333", "Resonance", "HOME", "Odyssey", 212))
+  app.state.results = tracks
+  app.state.queue_tracks = tracks
+  app.state.queue_index = 0
+
+  # Feed synthetic audio frame into visualizer for preview
+  pcm = StaticArray[F32, 512].zero()
+  pi: Usize = 0
+  while pi < 512
+    t = pi.to_f64 / 512.0
+    pcm[pi] = (0.45 * math.sin(2.0 * visualizer.viz_pi * 4.0 * t) + 0.25 * math.sin(2.0 * visualizer.viz_pi * 14.0 * t)).to_f32
+    pi += 1
+  end
+  app.visualizer.process_frame(&pcm[0], 512)
+
+  c = canvas_init(bitcast[Ptr[U32]](raw), w, h)
+  canvas_set_font(&c, &fe)
+  app.render_frame(&c, win_input_empty())
+  canvas_save_ppm(&c, out_path)
+end

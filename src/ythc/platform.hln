@@ -1,0 +1,733 @@
+# Platform constants, XDG paths, mpv command/env builders, and desktop theme resolution
+# (Omarchy, KDE Plasma, GNOME / XDG Desktop Portal, and Hyprland corner rounding + reload socket).
+
+import "std/env" as env
+import "std/fs" as fs
+import "std/json" as json
+import "std/path" as path
+import "std/process" as process
+import "std/str" as str
+import "std/sync" as sync
+import "std/thread" as thread
+import "std/time" as time
+import "gfx/color"
+import "ythc/unix_sock"
+
+const app_id: String = "org.ythc.Player"
+const app_name: String = "YTHC"
+const binary_name: String = "ythc"
+const app_version: String = "0.2.0"
+const audio_client_name: String = "org.ythc.Player"
+
+def config_dir() -> String
+  xdg = env.get_or("XDG_CONFIG_HOME", "")
+  if xdg.len > 0
+    return path.join(xdg, binary_name)
+  end
+  home = env.get_or("HOME", "")
+  if home.len > 0
+    return path.join(path.join(home, ".config"), binary_name)
+  end
+  path.join("/tmp", binary_name)
+end
+
+def omarchy_current_dir() -> String
+  state_home = env.get_or("XDG_STATE_HOME", "")
+  if state_home.len == 0
+    home = env.get_or("HOME", "")
+    if home.len > 0
+      state_home = path.join(path.join(home, ".local"), "state")
+    end
+  end
+  if state_home.len > 0
+    return path.join(path.join(state_home, "omarchy"), "current")
+  end
+  ""
+end
+
+def omarchy_theme_dir() -> String
+  cur = omarchy_current_dir()
+  if cur.len > 0
+    return path.join(cur, "theme")
+  end
+  ""
+end
+
+def mpv_command(socket_path: String) -> Array[String]
+  args = Array[String].new()
+  args.push("--no-config")
+  args.push("--no-video")
+  args.push("--force-window=no")
+  args.push("--idle=yes")
+  args.push("--really-quiet")
+  args.push("--no-terminal")
+  args.push("--audio-display=no")
+  args.push("--ytdl=yes")
+  args.push("--ytdl-format=234/233/bestaudio[protocol=m3u8_native]/bestaudio/best")
+  args.push("--ytdl-raw-options=no-playlist=")
+  args.push("--script-opts=ytdl_hook-all_formats=no")
+  args.push("--ao=pipewire,pulse,alsa")
+  args.push("--audio-client-name=#{audio_client_name}")
+  args.push("--input-ipc-server=#{socket_path}")
+  args
+end
+
+class ThemeColors
+  background: String
+  surface: String
+  darker_background: String
+  border: String
+  foreground: String
+  muted: String
+  accent: String
+  accent_secondary: String
+  accent_foreground: String
+  light: Bool
+  corner_radius: I32
+
+  def initialize()
+    @background = "#121216"
+    @surface = "#191920"
+    @darker_background = "#0c0c10"
+    @border = "#2a2a34"
+    @foreground = "#f3f4f6"
+    @muted = "#a1a1aa"
+    @accent = "#f43f5e"
+    @accent_secondary = "#38bdf8"
+    @accent_foreground = "#ffffff"
+    @light = false
+    @corner_radius = 10
+  end
+end
+
+def hex_nibble_val(c: U8) -> I32
+  if c >= '0' and c <= '9'
+    return (c - '0').to_i32
+  end
+  if c >= 'a' and c <= 'f'
+    return (c - 'a' + 10).to_i32
+  end
+  if c >= 'A' and c <= 'F'
+    return (c - 'A' + 10).to_i32
+  end
+  -1
+end
+
+def is_hex_digit_byte(c: U8) -> Bool
+  hex_nibble_val(c) >= 0
+end
+
+def parse_hex_byte(hi_c: U8, lo_c: U8) -> I32?
+  hi = hex_nibble_val(hi_c)
+  lo = hex_nibble_val(lo_c)
+  if hi < 0 or lo < 0
+    return nil
+  end
+  (hi << 4) | lo
+end
+
+def parse_hex_color(hex: String, fallback: Color) -> Color
+  if hex.len != 7 or hex[0] != '#'
+    return fallback
+  end
+  r_opt = parse_hex_byte(hex[1], hex[2])
+  g_opt = parse_hex_byte(hex[3], hex[4])
+  b_opt = parse_hex_byte(hex[5], hex[6])
+  if r_opt == nil or g_opt == nil or b_opt == nil
+    return fallback
+  end
+  rgb(r_opt.to_u8, g_opt.to_u8, b_opt.to_u8)
+end
+
+def compute_accent_foreground(hex_color: String) -> String
+  if hex_color.len != 7 or hex_color[0] != '#'
+    return "#ffffff"
+  end
+  r_opt = parse_hex_byte(hex_color[1], hex_color[2])
+  g_opt = parse_hex_byte(hex_color[3], hex_color[4])
+  b_opt = parse_hex_byte(hex_color[5], hex_color[6])
+  if r_opt == nil or g_opt == nil or b_opt == nil
+    return "#ffffff"
+  end
+  r = r_opt.to_f64 / 255.0
+  g = g_opt.to_f64 / 255.0
+  b = b_opt.to_f64 / 255.0
+  lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+  if lum > 0.54
+    return "#111111"
+  end
+  "#ffffff"
+end
+
+def hex2_lower(v: I32) -> String
+  c = v
+  if c < 0
+    c = 0
+  elsif c > 255
+    c = 255
+  end
+  digits = "0123456789abcdef"
+  hi = ((c >> 4) & 0x0F).to_usize
+  lo = (c & 0x0F).to_usize
+  buf = Array[U8].new()
+  buf.push(digits[hi])
+  buf.push(digits[lo])
+  buf.as_slice.to_string
+end
+
+def rgb_to_hex(r: F64, g: F64, b: F64) -> String
+  rc = r
+  if rc < 0.0
+    rc = 0.0
+  elsif rc > 1.0
+    rc = 1.0
+  end
+  gc = g
+  if gc < 0.0
+    gc = 0.0
+  elsif gc > 1.0
+    gc = 1.0
+  end
+  bc = b
+  if bc < 0.0
+    bc = 0.0
+  elsif bc > 1.0
+    bc = 1.0
+  end
+  ri = (rc * 255.0 + 0.5).to_i32
+  gi = (gc * 255.0 + 0.5).to_i32
+  bi = (bc * 255.0 + 0.5).to_i32
+  "##{hex2_lower(ri)}#{hex2_lower(gi)}#{hex2_lower(bi)}"
+end
+
+def is_light_hex(hex: String) -> Bool
+  if hex.len != 7 or hex[0] != '#'
+    return false
+  end
+  r_opt = parse_hex_byte(hex[1], hex[2])
+  g_opt = parse_hex_byte(hex[3], hex[4])
+  b_opt = parse_hex_byte(hex[5], hex[6])
+  if r_opt == nil or g_opt == nil or b_opt == nil
+    return false
+  end
+  r = r_opt.to_f64 / 255.0
+  g = g_opt.to_f64 / 255.0
+  b = b_opt.to_f64 / 255.0
+  (0.2126 * r + 0.7152 * g + 0.0722 * b) > 0.5
+end
+
+def strip_toml_comment(line: String) -> String
+  in_single = false
+  in_double = false
+  i: Usize = 0
+  while i < line.len
+    c = line[i]
+    if c == 39 and !in_double
+      in_single = !in_single
+    elsif c == '"' and !in_single
+      in_double = !in_double
+    elsif c == '#' and !in_single and !in_double
+      after_eq = false
+      j = i
+      while j > 0
+        j -= 1
+        prev = line[j]
+        if prev == ' ' or prev == '\t'
+          next
+        end
+        after_eq = (prev == '=')
+        break
+      end
+      looks_hex = after_eq and i + 1 < line.len and is_hex_digit_byte(line[i + 1])
+      if !looks_hex
+        return line.slice(0, i).to_string
+      end
+    end
+    i += 1
+  end
+  line
+end
+
+def unquote_toml(val: String) -> String
+  if val.len >= 2
+    first = val[0]
+    last = val[val.len - 1]
+    if (first == '"' and last == '"') or (first == 39 and last == 39)
+      return str.trim(val.slice(1, val.len - 1).to_string)
+    end
+  end
+  val
+end
+
+def load_omarchy_theme(custom_path: String = "") -> ThemeColors
+  colors = ThemeColors.new()
+  target = custom_path
+  if target.len == 0
+    tdir = omarchy_theme_dir()
+    if tdir.len > 0
+      target = path.join(tdir, "colors.toml")
+    end
+  end
+  if target.len == 0 or !fs.exists(target)
+    return colors
+  end
+  raw_opt = fs.read_file(target)
+  if raw_opt == nil
+    return colors
+  end
+  raw: String = raw_opt
+
+  light_fg = ""
+  dark_fg = ""
+  muted_raw = ""
+  selection = ""
+  dark_bg = ""
+  darker_bg = ""
+  lighter_bg = ""
+  cyan_col = ""
+  green_col = ""
+  blue_col = ""
+
+  lines = str.split(raw, '\n')
+  li: Usize = 0
+  while li < lines.len
+    line = str.trim(strip_toml_comment(lines[li]))
+    li += 1
+    if line.len == 0 or line[0] == '[' or line[0] == '#'
+      next
+    end
+    eq = str.index_of(line, "=")
+    if eq == nil
+      next
+    end
+    key = str.to_lower(str.trim(line.slice(0, eq).to_string))
+    val = unquote_toml(str.trim(line.slice(eq + 1, line.len).to_string))
+    if val.len == 0
+      next
+    end
+
+    if key == "accent"
+      colors.accent = val
+    elsif key == "background" or key == "bg"
+      colors.background = val
+    elsif key == "foreground" or key == "fg"
+      colors.foreground = val
+    elsif key == "lighter_background"
+      lighter_bg = val
+    elsif key == "dark_background"
+      dark_bg = val
+    elsif key == "darker_background"
+      darker_bg = val
+    elsif key == "selection"
+      selection = val
+    elsif key == "light_foreground"
+      light_fg = val
+    elsif key == "dark_foreground"
+      dark_fg = val
+    elsif key == "muted" or key == "color8"
+      if key == "muted" or muted_raw.len == 0
+        muted_raw = val
+      end
+    elsif key == "cyan" or key == "bright_cyan"
+      if key == "cyan" or cyan_col.len == 0
+        cyan_col = val
+      end
+    elsif key == "green" or key == "bright_green"
+      if key == "green" or green_col.len == 0
+        green_col = val
+      end
+    elsif key == "blue"
+      blue_col = val
+    elsif key == "mode" or key == "theme_type"
+      colors.light = (str.to_lower(val) == "light")
+    end
+  end
+
+  if lighter_bg.len > 0
+    colors.surface = lighter_bg
+  else
+    colors.surface = colors.background
+  end
+
+  if darker_bg.len > 0
+    colors.darker_background = darker_bg
+  elsif dark_bg.len > 0
+    colors.darker_background = dark_bg
+  else
+    if colors.light
+      colors.darker_background = "#e5e7eb"
+    else
+      colors.darker_background = "#0c0c10"
+    end
+  end
+
+  if selection.len > 0
+    colors.border = selection
+  elsif darker_bg.len > 0
+    colors.border = darker_bg
+  end
+
+  if colors.light
+    if dark_fg.len > 0
+      colors.muted = dark_fg
+    elsif muted_raw.len > 0
+      colors.muted = muted_raw
+    end
+  else
+    if light_fg.len > 0
+      colors.muted = light_fg
+    elsif muted_raw.len > 0
+      colors.muted = muted_raw
+    end
+  end
+
+  if cyan_col.len > 0
+    colors.accent_secondary = cyan_col
+  elsif green_col.len > 0
+    colors.accent_secondary = green_col
+  elsif blue_col.len > 0
+    colors.accent_secondary = blue_col
+  end
+
+  colors.accent_foreground = compute_accent_foreground(colors.accent)
+  colors
+end
+
+def kde_rgb_to_hex(rgb_str: String) -> String
+  parts = str.split(rgb_str, ',')
+  if parts.len != 3
+    return ""
+  end
+  r_opt = str.parse_i64(str.trim(parts[0]))
+  g_opt = str.parse_i64(str.trim(parts[1]))
+  b_opt = str.parse_i64(str.trim(parts[2]))
+  if r_opt == nil or g_opt == nil or b_opt == nil
+    return ""
+  end
+  "##{hex2_lower(r_opt.to_i32)}#{hex2_lower(g_opt.to_i32)}#{hex2_lower(b_opt.to_i32)}"
+end
+
+def load_kde_theme(out_colors: ThemeColors, custom_path: String = "") -> Bool
+  target = custom_path
+  if target.len == 0
+    xdg = env.get_or("XDG_CONFIG_HOME", "")
+    if xdg.len > 0
+      target = path.join(xdg, "kdeglobals")
+    else
+      home = env.get_or("HOME", "")
+      if home.len > 0
+        target = path.join(path.join(home, ".config"), "kdeglobals")
+      end
+    end
+  end
+  if target.len == 0 or !fs.exists(target)
+    return false
+  end
+  raw_opt = fs.read_file(target)
+  if raw_opt == nil
+    return false
+  end
+  raw: String = raw_opt
+
+  section = ""
+  win_bg = ""
+  win_fg = ""
+  view_bg = ""
+  sel_bg = ""
+  inactive_fg = ""
+
+  lines = str.split(raw, '\n')
+  li: Usize = 0
+  while li < lines.len
+    line = str.trim(lines[li])
+    li += 1
+    if line.len == 0 or line[0] == '#' or line[0] == ';'
+      next
+    end
+    if line[0] == '[' and line[line.len - 1] == ']'
+      section = str.trim(line.slice(1, line.len - 1).to_string)
+      next
+    end
+    eq = str.index_of(line, "=")
+    if eq == nil
+      next
+    end
+    key = str.trim(line.slice(0, eq).to_string)
+    val = str.trim(line.slice(eq + 1, line.len).to_string)
+
+    if section == "Colors:Window"
+      if key == "BackgroundNormal"
+        win_bg = kde_rgb_to_hex(val)
+      elsif key == "ForegroundNormal"
+        win_fg = kde_rgb_to_hex(val)
+      elsif key == "ForegroundInactive"
+        inactive_fg = kde_rgb_to_hex(val)
+      end
+    elsif section == "Colors:View"
+      if key == "BackgroundNormal"
+        view_bg = kde_rgb_to_hex(val)
+      end
+    elsif section == "Colors:Selection"
+      if key == "BackgroundNormal"
+        sel_bg = kde_rgb_to_hex(val)
+      end
+    end
+  end
+
+  if win_bg.len == 0 or win_fg.len == 0
+    return false
+  end
+
+  if view_bg.len > 0
+    out_colors.background = view_bg
+  else
+    out_colors.background = win_bg
+  end
+  out_colors.surface = win_bg
+  out_colors.foreground = win_fg
+  if inactive_fg.len > 0
+    out_colors.muted = inactive_fg
+  else
+    out_colors.muted = "#9ca3af"
+  end
+  out_colors.light = is_light_hex(out_colors.background)
+  if out_colors.light
+    out_colors.darker_background = "#e2e5ea"
+    out_colors.border = "#cbd5e1"
+  else
+    out_colors.darker_background = "#0e1015"
+    out_colors.border = "#333945"
+  end
+  if sel_bg.len > 0
+    out_colors.accent = sel_bg
+  end
+  out_colors.accent_foreground = compute_accent_foreground(out_colors.accent)
+  true
+end
+
+def query_hyprland_rounding() -> I32
+  sig = env.get_or("HYPRLAND_INSTANCE_SIGNATURE", "")
+  if sig.len == 0
+    return -1
+  end
+  args = Array[String].new()
+  args.push("-j")
+  args.push("getoption")
+  args.push("decoration:rounding")
+  res = process.capture("hyprctl", args)
+  match res
+  when .ok(out)
+    if out.status != 0
+      return -1
+    end
+    parsed = json.parse(out.stdout)
+    match parsed
+    when .ok(jv)
+      iv = json.obj_get_i64(jv, "int")
+      if iv != nil
+        r = iv.to_i32
+        if r < 0
+          return 0
+        elsif r > 16
+          return 16
+        end
+        return r
+      end
+    when .err(_)
+      return -1
+    end
+  when .err(_)
+    return -1
+  end
+  -1
+end
+
+def resolve_desktop_theme(
+  portal_color_scheme: I32 = 0,
+  portal_has_accent: Bool = false,
+  portal_r: F64 = 0.0,
+  portal_g: F64 = 0.0,
+  portal_b: F64 = 0.0,
+  custom_omarchy_path: String = "",
+  custom_kde_path: String = ""
+) -> ThemeColors
+  colors = ThemeColors.new()
+
+  omarchy_path = custom_omarchy_path
+  if omarchy_path.len == 0
+    tdir = omarchy_theme_dir()
+    if tdir.len > 0
+      omarchy_path = path.join(tdir, "colors.toml")
+    end
+  end
+
+  if omarchy_path.len > 0 and fs.exists(omarchy_path)
+    colors = load_omarchy_theme(omarchy_path)
+  elsif load_kde_theme(colors, custom_kde_path)
+    if portal_has_accent
+      colors.accent = rgb_to_hex(portal_r, portal_g, portal_b)
+      colors.accent_foreground = compute_accent_foreground(colors.accent)
+    end
+  else
+    is_light = (portal_color_scheme == 2)
+    colors.light = is_light
+    if is_light
+      colors.background = "#f6f7f9"
+      colors.surface = "#eceef2"
+      colors.darker_background = "#e2e5ec"
+      colors.border = "#d0d5dd"
+      colors.foreground = "#18181b"
+      colors.muted = "#52525b"
+      colors.accent = "#e11d48"
+      colors.accent_secondary = "#0284c7"
+    end
+    if portal_has_accent
+      colors.accent = rgb_to_hex(portal_r, portal_g, portal_b)
+    end
+    colors.accent_foreground = compute_accent_foreground(colors.accent)
+  end
+
+  hypr_round = query_hyprland_rounding()
+  if hypr_round >= 0
+    colors.corner_radius = hypr_round
+  end
+
+  colors
+end
+
+def to_gfx_theme(tc: ThemeColors) -> Theme
+  bg = parse_hex_color(tc.background, color_from_hex(0x121216))
+  bg_bot = parse_hex_color(tc.darker_background, color_from_hex(0x0C0C10))
+  surf = parse_hex_color(tc.surface, color_from_hex(0x191920))
+  bdr = parse_hex_color(tc.border, color_from_hex(0x2A2A34))
+  fg = parse_hex_color(tc.foreground, color_from_hex(0xF3F4F6))
+  mut_c = parse_hex_color(tc.muted, color_from_hex(0xA1A1AA))
+  acc = parse_hex_color(tc.accent, color_from_hex(0xF43F5E))
+  acc2 = parse_hex_color(tc.accent_secondary, color_from_hex(0x38BDF8))
+  acc_fg = parse_hex_color(tc.accent_foreground, rgb(255, 255, 255))
+
+  panel_bg = color_lerp(bg, surf, 0.45.to_f32)
+  panel_hdr = surf
+  hi_line = rgba(255, 255, 255, 18)
+  shadow_c = rgba(0, 0, 0, 125)
+  input_bg = bg_bot
+  if tc.light
+    hi_line = rgba(255, 255, 255, 200)
+    shadow_c = rgba(15, 23, 42, 34)
+    input_bg = color_lerp(bg, rgb(255, 255, 255), 0.7.to_f32)
+  end
+
+  Theme.new(
+    bg,
+    bg_bot,
+    panel_bg,
+    panel_hdr,
+    bdr,
+    hi_line,
+    fg,
+    mut_c,
+    acc,
+    acc2,
+    color_lerp(acc, rgb(255, 255, 255), 0.16.to_f32),
+    color_lerp(acc, rgb(0, 0, 0), 0.18.to_f32),
+    acc_fg,
+    surf,
+    color_lerp(surf, fg, 0.08.to_f32),
+    color_lerp(surf, bg_bot, 0.30.to_f32),
+    input_bg,
+    acc,
+    bg_bot,
+    color_from_hex(0x34D399),
+    color_from_hex(0xFBBF24),
+    color_from_hex(0xF87171),
+    shadow_c,
+    tc.corner_radius,
+    tc.light
+  )
+end
+
+class HyprlandEventWatcher
+  running: AtomicBool
+  reload_pending: AtomicBool
+  sock_path: String
+  worker: Thread?
+
+  def initialize()
+    @running = AtomicBool.new(0)
+    @reload_pending = AtomicBool.new(0)
+    @sock_path = ""
+    @worker = nil
+  end
+
+  def start() -> Void
+    if @running.load()
+      return
+    end
+    sig = env.get_or("HYPRLAND_INSTANCE_SIGNATURE", "")
+    rt_dir = env.get_or("XDG_RUNTIME_DIR", "")
+    if sig.len == 0 or rt_dir.len == 0
+      return
+    end
+    sp = path.join(path.join(path.join(rt_dir, "hypr"), sig), ".socket2.sock")
+    if !fs.exists(sp)
+      return
+    end
+    @sock_path = sp
+    @running.store(true)
+    self_ref = self
+    @worker = thread.spawn(fn() do
+      self_ref.watch_loop()
+    end)
+  end
+
+  def stop() -> Void
+    @running.store(false)
+  end
+
+  def take_reload_pending() -> Bool
+    @reload_pending.swap(false)
+  end
+
+  def watch_loop() -> Void
+    chunk = Heap.alloc_slice[U8](1024)
+    defer Heap.free_slice(chunk)
+    while @running.load()
+      sock_opt = unix_connect(@sock_path)
+      if sock_opt == nil
+        time.sleep_ms(1500)
+        next
+      end
+      sock: UnixSocket = sock_opt
+      buf = ""
+      while @running.load()
+        pr = sock.poll_read(500)
+        if pr < 0
+          break
+        end
+        if pr == 0
+          next
+        end
+        n = sock.recv_chunk(chunk.ptr, 1024)
+        if n <= 0
+          break
+        end
+        buf = buf + String.from_bytes(chunk.ptr, n.to_usize)
+        while true
+          nl = str.index_of(buf, "\n")
+          if nl == nil
+            break
+          end
+          line = buf.slice(0, nl).to_string
+          buf = buf.slice(nl + 1, buf.len).to_string
+          if str.starts_with(line, "configreloaded>>")
+            @reload_pending.store(true)
+          end
+        end
+      end
+      sock.close()
+      if @running.load()
+        time.sleep_ms(1000)
+      end
+    end
+  end
+end

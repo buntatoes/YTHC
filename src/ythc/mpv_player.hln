@@ -1,0 +1,543 @@
+# Controls an idle background mpv process over its UNIX socket JSON IPC protocol.
+
+import "std/env" as env
+import "std/fs" as fs
+import "std/json" as json
+import "std/path" as path
+import "std/process" as process
+import "std/rand" as rand
+import "std/str" as str
+import "std/thread" as thread
+import "std/time" as time
+import "ythc/models"
+import "ythc/platform" as platform
+import "ythc/unix_sock"
+
+def default_mpv_socket_path() -> String
+  rt_dir = env.get_or("XDG_RUNTIME_DIR", "")
+  base = fs.temp_dir()
+  if rt_dir.len > 0 and fs.exists(rt_dir)
+    base = rt_dir
+  end
+  tok = rand.hex_token(4)
+  hex_id = "00000000"
+  match tok
+  when .ok(s)
+    hex_id = s
+  when .err(_)
+    hex_id = "00000000"
+  end
+  path.join(base, "ythc-mpv-#{process.pid()}-#{hex_id}.sock")
+end
+
+def json_as_number(v: JsonValue) -> F64?
+  json.as_f64(v)
+end
+
+class MpvPlayer
+  socket_path: String
+  should_spawn: Bool
+  child: ChildProcess?
+  sock: UnixSocket?
+  reader_thread: Thread?
+  write_mtx: Mutex
+  state_mtx: Mutex
+  request_id: I64
+  running: Bool
+
+  cur_state: PlaybackState
+  cur_volume: F64
+  cur_position: F64
+  cur_duration: F64
+
+  on_state_change: (Fn(PlaybackState) -> Void)?
+  on_time_update: (Fn(F64, F64) -> Void)?
+  on_track_end: (Fn() -> Void)?
+  on_error: (Fn(String) -> Void)?
+
+  def initialize(socket_path: String = "", should_spawn: Bool = true)
+    if socket_path.len > 0
+      @socket_path = socket_path
+    else
+      @socket_path = default_mpv_socket_path()
+    end
+    @should_spawn = should_spawn
+    @child = nil
+    @sock = nil
+    @reader_thread = nil
+    @write_mtx = Mutex.new()
+    @state_mtx = Mutex.new()
+    @request_id = 0
+    @running = false
+    @cur_state = PlaybackState.stopped
+    @cur_volume = 80.0
+    @cur_position = 0.0
+    @cur_duration = 0.0
+    @on_state_change = nil
+    @on_time_update = nil
+    @on_track_end = nil
+    @on_error = nil
+  end
+
+  def state() -> PlaybackState
+    @state_mtx.lock()
+    s = @cur_state
+    @state_mtx.unlock()
+    s
+  end
+
+  def volume() -> F64
+    @state_mtx.lock()
+    v = @cur_volume
+    @state_mtx.unlock()
+    v
+  end
+
+  def position() -> F64
+    @state_mtx.lock()
+    p = @cur_position
+    @state_mtx.unlock()
+    p
+  end
+
+  def duration() -> F64
+    @state_mtx.lock()
+    d = @cur_duration
+    @state_mtx.unlock()
+    d
+  end
+
+  def is_running() -> Bool
+    @state_mtx.lock()
+    r = @running
+    @state_mtx.unlock()
+    r
+  end
+
+  def spawn_mpv() -> Bool
+    @write_mtx.lock()
+    prev_app = env.get("PULSE_PROP_application.name")
+    prev_ico = env.get("PULSE_PROP_application.icon_name")
+    prev_role = env.get("PULSE_PROP_media.role")
+    _ = env.set("PULSE_PROP_application.name", platform.audio_client_name)
+    _ = env.set("PULSE_PROP_application.icon_name", platform.binary_name)
+    _ = env.set("PULSE_PROP_media.role", "music")
+
+    sr = process.spawn_argv("mpv", mpv_command(@socket_path))
+
+    if prev_app != nil
+      _ = env.set("PULSE_PROP_application.name", prev_app)
+    else
+      _ = env.unset("PULSE_PROP_application.name")
+    end
+    if prev_ico != nil
+      _ = env.set("PULSE_PROP_application.icon_name", prev_ico)
+    else
+      _ = env.unset("PULSE_PROP_application.icon_name")
+    end
+    if prev_role != nil
+      _ = env.set("PULSE_PROP_media.role", prev_role)
+    else
+      _ = env.unset("PULSE_PROP_media.role")
+    end
+    @write_mtx.unlock()
+
+    match sr
+    when .ok(ch)
+      @child = ch
+      return true
+    when .err(e)
+      cb = @on_error
+      if cb != nil
+        cb("Failed to start mpv: #{e}")
+      end
+      return false
+    end
+    false
+  end
+
+  def connect_socket() -> Bool
+    deadline_ms = time.monotonic_ms() + 5000
+    while true
+      s_opt = unix_connect(@socket_path)
+      if s_opt != nil
+        @sock = s_opt
+        return true
+      end
+      if time.monotonic_ms() > deadline_ms
+        cb = @on_error
+        if cb != nil
+          cb("Timed out waiting for mpv IPC socket at #{@socket_path}")
+        end
+        return false
+      end
+      time.sleep_ms(40)
+    end
+    false
+  end
+
+  def send_command(cmd_arr: Array[JsonValue]) -> Void
+    s_opt = @sock
+    if s_opt == nil
+      return
+    end
+    @write_mtx.lock()
+    @request_id += 1
+    fields = Array[JsonField].new()
+    fields.push(JsonField.new("command", json.j_arr(cmd_arr)))
+    fields.push(JsonField.new("request_id", json.j_int(@request_id)))
+    payload = json.stringify(json.j_obj(fields)) + "\n"
+    s_cur = @sock
+    ok = false
+    if s_cur != nil
+      ok = s_cur.send_str(payload)
+    end
+    @write_mtx.unlock()
+    if !ok
+      cb = @on_error
+      if cb != nil
+        cb("mpv IPC write failed")
+      end
+    end
+  end
+
+  def observe_properties() -> Void
+    c1 = Array[JsonValue].new()
+    c1.push(json.j_str("observe_property"))
+    c1.push(json.j_int(1))
+    c1.push(json.j_str("time-pos"))
+    self.send_command(c1)
+
+    c2 = Array[JsonValue].new()
+    c2.push(json.j_str("observe_property"))
+    c2.push(json.j_int(2))
+    c2.push(json.j_str("duration"))
+    self.send_command(c2)
+
+    c3 = Array[JsonValue].new()
+    c3.push(json.j_str("observe_property"))
+    c3.push(json.j_int(3))
+    c3.push(json.j_str("pause"))
+    self.send_command(c3)
+  end
+
+  def start() -> Bool
+    if self.is_running()
+      return true
+    end
+    if @should_spawn and fs.exists(@socket_path)
+      _ = fs.remove(@socket_path)
+    end
+    if @should_spawn
+      if !self.spawn_mpv()
+        return false
+      end
+    end
+    if !self.connect_socket()
+      return false
+    end
+    @state_mtx.lock()
+    @running = true
+    @state_mtx.unlock()
+
+    self_ref = self
+    @reader_thread = thread.spawn(fn() do
+      self_ref.reader_loop()
+    end)
+    self.observe_properties()
+    self.set_volume(self.volume())
+    true
+  end
+
+  def ensure_started() -> Bool
+    if !self.is_running()
+      return self.start()
+    end
+    true
+  end
+
+  def load_url(url: String) -> Void
+    if !self.ensure_started()
+      return
+    end
+    @state_mtx.lock()
+    @cur_position = 0.0
+    @cur_duration = 0.0
+    @state_mtx.unlock()
+
+    cmd1 = Array[JsonValue].new()
+    cmd1.push(json.j_str("loadfile"))
+    cmd1.push(json.j_str(url))
+    cmd1.push(json.j_str("replace"))
+    self.send_command(cmd1)
+
+    cmd2 = Array[JsonValue].new()
+    cmd2.push(json.j_str("set_property"))
+    cmd2.push(json.j_str("pause"))
+    cmd2.push(json.j_bool(false))
+    self.send_command(cmd2)
+
+    self.update_state(PlaybackState.playing)
+  end
+
+  def pause() -> Void
+    if !self.is_running()
+      return
+    end
+    cmd = Array[JsonValue].new()
+    cmd.push(json.j_str("set_property"))
+    cmd.push(json.j_str("pause"))
+    cmd.push(json.j_bool(true))
+    self.send_command(cmd)
+    self.update_state(PlaybackState.paused)
+  end
+
+  def resume() -> Void
+    if !self.is_running()
+      return
+    end
+    cmd = Array[JsonValue].new()
+    cmd.push(json.j_str("set_property"))
+    cmd.push(json.j_str("pause"))
+    cmd.push(json.j_bool(false))
+    self.send_command(cmd)
+    self.update_state(PlaybackState.playing)
+  end
+
+  def toggle_pause() -> Void
+    if !self.is_running()
+      return
+    end
+    cur = self.state()
+    if cur == PlaybackState.paused
+      self.resume()
+    elsif cur == PlaybackState.playing
+      self.pause()
+    end
+  end
+
+  def stop() -> Void
+    if !self.is_running()
+      return
+    end
+    @state_mtx.lock()
+    @cur_position = 0.0
+    @cur_duration = 0.0
+    @state_mtx.unlock()
+
+    cmd = Array[JsonValue].new()
+    cmd.push(json.j_str("stop"))
+    self.send_command(cmd)
+    self.update_state(PlaybackState.stopped)
+  end
+
+  def seek(seconds_pos: F64) -> Void
+    if !self.is_running()
+      return
+    end
+    cmd = Array[JsonValue].new()
+    cmd.push(json.j_str("seek"))
+    cmd.push(json.j_num(seconds_pos))
+    cmd.push(json.j_str("absolute"))
+    self.send_command(cmd)
+  end
+
+  def set_volume(percent: F64) -> Void
+    clamped = percent
+    if clamped < 0.0
+      clamped = 0.0
+    elsif clamped > 150.0
+      clamped = 150.0
+    end
+    @state_mtx.lock()
+    @cur_volume = clamped
+    @state_mtx.unlock()
+    if self.is_running()
+      cmd = Array[JsonValue].new()
+      cmd.push(json.j_str("set_property"))
+      cmd.push(json.j_str("volume"))
+      cmd.push(json.j_num(clamped))
+      self.send_command(cmd)
+    end
+  end
+
+  def shutdown() -> Void
+    @state_mtx.lock()
+    @running = false
+    @state_mtx.unlock()
+
+    if @sock != nil
+      cmd = Array[JsonValue].new()
+      cmd.push(json.j_str("quit"))
+      self.send_command(cmd)
+    end
+
+    @write_mtx.lock()
+    s_opt = @sock
+    if s_opt != nil
+      s_opt.shutdown_both()
+      s_opt.close()
+      @sock = nil
+    end
+    @write_mtx.unlock()
+
+    rt = @reader_thread
+    if rt != nil
+      _ = rt.join()
+      @reader_thread = nil
+    end
+
+    ch = @child
+    if ch != nil
+      _ = ch.kill(15)
+      _ = ch.wait()
+      @child = nil
+    end
+
+    if @should_spawn and fs.exists(@socket_path)
+      _ = fs.remove(@socket_path)
+    end
+  end
+
+  def update_state(next_state: PlaybackState) -> Void
+    changed = false
+    @state_mtx.lock()
+    if @cur_state != next_state
+      @cur_state = next_state
+      changed = true
+    end
+    @state_mtx.unlock()
+    if changed
+      cb = @on_state_change
+      if cb != nil
+        cb(next_state)
+      end
+    end
+  end
+
+  def handle_property_change(name: String, val: JsonValue) -> Void
+    if name == "time-pos"
+      pos_opt = json_as_number(val)
+      if pos_opt == nil
+        return
+      end
+      pos = pos_opt
+      @state_mtx.lock()
+      @cur_position = pos
+      dur = @cur_duration
+      @state_mtx.unlock()
+      cb = @on_time_update
+      if cb != nil
+        cb(pos, dur)
+      end
+    elsif name == "duration"
+      dur_opt = json_as_number(val)
+      if dur_opt == nil
+        return
+      end
+      dur = dur_opt
+      @state_mtx.lock()
+      @cur_duration = dur
+      pos = @cur_position
+      @state_mtx.unlock()
+      cb = @on_time_update
+      if cb != nil
+        cb(pos, dur)
+      end
+    elsif name == "pause"
+      paused_opt = json.as_bool(val)
+      if paused_opt == nil
+        return
+      end
+      is_paused = paused_opt
+      changed = false
+      next_state = PlaybackState.stopped
+      @state_mtx.lock()
+      if @cur_state != PlaybackState.stopped
+        if is_paused
+          next_state = PlaybackState.paused
+        else
+          next_state = PlaybackState.playing
+        end
+        if @cur_state != next_state
+          @cur_state = next_state
+          changed = true
+        end
+      end
+      @state_mtx.unlock()
+      if changed
+        cb = @on_state_change
+        if cb != nil
+          cb(next_state)
+        end
+      end
+    end
+  end
+
+  def handle_end_file(reason: String) -> Void
+    if reason == "eof"
+      self.update_state(PlaybackState.stopped)
+      cb = @on_track_end
+      if cb != nil
+        cb()
+      end
+    elsif reason == "error"
+      self.update_state(PlaybackState.stopped)
+      cb = @on_error
+      if cb != nil
+        cb("mpv failed to play the resolved stream")
+      end
+    end
+  end
+
+  def handle_ipc_message(line: String) -> Void
+    parsed = json.parse(line)
+    match parsed
+    when .err(_)
+      return
+    when .ok(msg)
+      if json.as_obj(msg) == nil
+        return
+      end
+      ev = json.obj_get_str(msg, "event") ?? ""
+      if ev == "property-change"
+        name = json.obj_get_str(msg, "name") ?? ""
+        data_opt = json.obj_get(msg, "data")
+        if name.len > 0 and data_opt != nil
+          self.handle_property_change(name, data_opt)
+        end
+      elsif ev == "end-file"
+        reason = json.obj_get_str(msg, "reason") ?? ""
+        self.handle_end_file(reason)
+      end
+    end
+  end
+
+  def reader_loop() -> Void
+    chunk = Heap.alloc_slice[U8](4096)
+    defer Heap.free_slice(chunk)
+    buf = ""
+    while self.is_running()
+      s_opt = @sock
+      if s_opt == nil
+        break
+      end
+      n = s_opt.recv_chunk(chunk.ptr, 4096)
+      if n <= 0
+        break
+      end
+      buf = buf + String.from_bytes(chunk.ptr, n.to_usize)
+      while true
+        nl = str.index_of(buf, "\n")
+        if nl == nil
+          break
+        end
+        line = buf.slice(0, nl).to_string
+        buf = buf.slice(nl + 1, buf.len).to_string
+        if line.len > 0
+          self.handle_ipc_message(line)
+        end
+      end
+    end
+  end
+end

@@ -1,0 +1,204 @@
+# Unified @[nogc] Window abstraction over native Wayland and X11 / XWayland.
+
+import "events"
+import "wayland"
+import "x11"
+
+extern "C" def win_getenv(name: Ptr[U8]) -> Ptr[U8]? = "getenv"
+
+@[nogc]
+def choose_display_backend(requested: DisplayBackend, has_wayland: Bool, has_display: Bool) -> DisplayBackend
+  if requested == DisplayBackend.wayland
+    return DisplayBackend.wayland
+  elsif requested == DisplayBackend.x11
+    return DisplayBackend.x11
+  end
+  if has_wayland
+    return DisplayBackend.wayland
+  elsif has_display
+    return DisplayBackend.x11
+  end
+  DisplayBackend.auto
+end
+
+def parse_backend_name(name: String) -> DisplayBackend
+  if name == "wayland" or name == "wl"
+    return DisplayBackend.wayland
+  elsif name == "x11" or name == "xwayland" or name == "xorg"
+    return DisplayBackend.x11
+  end
+  DisplayBackend.auto
+end
+
+@[nogc]
+def win_env_nonempty(name: Ptr[U8]) -> Bool
+  v_opt = win_getenv(name)
+  if v_opt == nil
+    return false
+  end
+  v: Ptr[U8] = v_opt
+  v[0] != 0
+end
+
+struct Window
+  active_backend: DisplayBackend
+  wl: WlWindow
+  x11: X11Window
+end
+
+@[nogc]
+def window_empty() -> Window
+  Window.new(DisplayBackend.auto, wl_window_empty(), x11_window_empty())
+end
+
+@[nogc]
+def window_open(w: Ptr[Window], title: Ptr[U8], app_id: Ptr[U8], width: I32, height: I32, requested: DisplayBackend) -> Bool
+  w.* = window_empty()
+  has_wl = win_env_nonempty("WAYLAND_DISPLAY") and win_env_nonempty("XDG_RUNTIME_DIR")
+  has_x11 = win_env_nonempty("DISPLAY")
+  first = choose_display_backend(requested, has_wl, has_x11)
+
+  if first == DisplayBackend.wayland
+    if wl_window_open(&w.wl, title, app_id, width, height)
+      w.active_backend = DisplayBackend.wayland
+      return true
+    end
+    if requested == DisplayBackend.auto and has_x11
+      if x11_window_open(&w.x11, title, width, height)
+        w.active_backend = DisplayBackend.x11
+        return true
+      end
+    end
+    return false
+  elsif first == DisplayBackend.x11
+    if x11_window_open(&w.x11, title, width, height)
+      w.active_backend = DisplayBackend.x11
+      return true
+    end
+    if requested == DisplayBackend.auto and has_wl
+      if wl_window_open(&w.wl, title, app_id, width, height)
+        w.active_backend = DisplayBackend.wayland
+        return true
+      end
+    end
+    return false
+  end
+  false
+end
+
+@[nogc]
+def window_is_closed(w: Ptr[Window]) -> Bool
+  if w.active_backend == DisplayBackend.wayland
+    return w.wl.closed
+  elsif w.active_backend == DisplayBackend.x11
+    return w.x11.closed
+  end
+  true
+end
+
+@[nogc]
+def window_needs_redraw(w: Ptr[Window]) -> Bool
+  if w.active_backend == DisplayBackend.wayland
+    return w.wl.needs_redraw
+  elsif w.active_backend == DisplayBackend.x11
+    return w.x11.needs_redraw
+  end
+  false
+end
+
+@[nogc]
+def window_width(w: Ptr[Window]) -> I32
+  if w.active_backend == DisplayBackend.wayland
+    return w.wl.width
+  elsif w.active_backend == DisplayBackend.x11
+    return w.x11.width
+  end
+  0
+end
+
+@[nogc]
+def window_height(w: Ptr[Window]) -> I32
+  if w.active_backend == DisplayBackend.wayland
+    return w.wl.height
+  elsif w.active_backend == DisplayBackend.x11
+    return w.x11.height
+  end
+  0
+end
+
+@[nogc]
+def window_pixel_buffer(w: Ptr[Window]) -> WinPixelBuffer
+  if w.active_backend == DisplayBackend.wayland
+    return wl_window_pixel_buffer(&w.wl)
+  elsif w.active_backend == DisplayBackend.x11
+    return x11_window_pixel_buffer(&w.x11)
+  end
+  WinPixelBuffer.new(nil, 0, 0, 120)
+end
+
+@[nogc]
+def window_input(w: Ptr[Window]) -> WinInput
+  if w.active_backend == DisplayBackend.wayland
+    return w.wl.input
+  elsif w.active_backend == DisplayBackend.x11
+    return w.x11.input
+  end
+  win_input_empty()
+end
+
+@[nogc]
+def window_set_cursor(w: Ptr[Window], shape: CursorShape) -> Void
+  if w.active_backend == DisplayBackend.wayland
+    wl_set_cursor(&w.wl, shape)
+  elsif w.active_backend == DisplayBackend.x11
+    x11_set_cursor(&w.x11, shape)
+  end
+end
+
+@[nogc]
+def window_present(w: Ptr[Window]) -> Bool
+  if w.active_backend == DisplayBackend.wayland
+    return wl_window_present(&w.wl)
+  elsif w.active_backend == DisplayBackend.x11
+    return x11_window_present(&w.x11)
+  end
+  false
+end
+
+@[nogc]
+def window_begin_frame_input(w: Ptr[Window]) -> Void
+  if w.active_backend == DisplayBackend.wayland
+    wl_begin_frame_input(&w.wl)
+  elsif w.active_backend == DisplayBackend.x11
+    x11_begin_frame_input(&w.x11)
+  end
+end
+
+@[nogc]
+def window_pump_events(w: Ptr[Window], timeout_ms: I32) -> Bool
+  if w.active_backend == DisplayBackend.wayland
+    return wl_pump_events(&w.wl, timeout_ms)
+  elsif w.active_backend == DisplayBackend.x11
+    return x11_pump_events(&w.x11, timeout_ms)
+  end
+  false
+end
+
+@[nogc]
+def window_close(w: Ptr[Window]) -> Void
+  if w.active_backend == DisplayBackend.wayland
+    wl_window_close(&w.wl)
+  elsif w.active_backend == DisplayBackend.x11
+    x11_window_close(&w.x11)
+  end
+  w.active_backend = DisplayBackend.auto
+end
+
+def window_backend_label(w: Ptr[Window]) -> String
+  if w.active_backend == DisplayBackend.wayland
+    return "Wayland"
+  elsif w.active_backend == DisplayBackend.x11
+    return "X11"
+  end
+  "Headless"
+end

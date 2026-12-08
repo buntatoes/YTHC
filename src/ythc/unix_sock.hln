@@ -1,0 +1,153 @@
+# POSIX AF_UNIX stream socket helpers in pure H for mpv JSON IPC and Hyprland event listening.
+
+@[repr(C)]
+struct UnixAddrStorage
+  sun_family: U16
+  sun_path: StaticArray[U8, 108]
+end
+
+@[repr(C)]
+struct UnixPollFd
+  fd: I32
+  events: I16
+  revents: I16
+end
+
+const unix_af: I32 = 1
+const unix_sock_stream: I32 = 1
+const unix_sock_cloexec: I32 = 0x80000
+const unix_pollin: I16 = 1
+
+extern "C" def usock_socket(domain: I32, kind: I32, proto: I32) -> I32 = "socket"
+extern "C" def usock_connect(fd: I32, addr: Ptr[UnixAddrStorage], addrlen: U32) -> I32 = "connect"
+extern "C" def usock_bind(fd: I32, addr: Ptr[UnixAddrStorage], addrlen: U32) -> I32 = "bind"
+extern "C" def usock_listen(fd: I32, backlog: I32) -> I32 = "listen"
+extern "C" def usock_accept(fd: I32, addr: Ptr[U8]?, addrlen: Ptr[U32]?) -> I32 = "accept"
+extern "C" def usock_send(fd: I32, buf: Ptr[U8], len: Usize, flags: I32) -> Isize = "send"
+extern "C" def usock_recv(fd: I32, buf: Ptr[U8], len: Usize, flags: I32) -> Isize = "recv"
+extern "C" def usock_poll(fds: Ptr[UnixPollFd], nfds: Usize, timeout_ms: I32) -> I32 = "poll"
+extern "C" def usock_shutdown(fd: I32, how: I32) -> I32 = "shutdown"
+extern "C" def usock_close(fd: I32) -> I32 = "close"
+
+def build_unix_addr(sock_path: String, out_len: Ptr[U32]) -> UnixAddrStorage?
+  if sock_path.len == 0 or sock_path.len >= 107
+    return nil
+  end
+  sa = UnixAddrStorage.zero()
+  sa.sun_family = unix_af.to_u16
+  i: Usize = 0
+  while i < sock_path.len
+    sa.sun_path[i] = sock_path[i]
+    i += 1
+  end
+  sa.sun_path[sock_path.len] = 0
+  out_len.* = (2 + sock_path.len + 1).to_u32
+  sa
+end
+
+class UnixSocket
+  fd: I32
+
+  def initialize(@fd: I32 = -1)
+  end
+
+  def is_open() -> Bool
+    @fd >= 0
+  end
+
+  def send_str(data: String) -> Bool
+    if @fd < 0
+      return false
+    end
+    sent: Usize = 0
+    while sent < data.len
+      rem = data.len - sent
+      p = data.cstr.offset(sent.to_i64)
+      n = usock_send(@fd, p, rem, 0x4000)
+      if n <= 0
+        return false
+      end
+      sent += n.to_usize
+    end
+    true
+  end
+
+  def recv_chunk(buf: Ptr[U8], cap: Usize) -> Isize
+    if @fd < 0 or cap == 0
+      return -1
+    end
+    usock_recv(@fd, buf, cap, 0)
+  end
+
+  def poll_read(timeout_ms: I32) -> I32
+    if @fd < 0
+      return -1
+    end
+    pfd = UnixPollFd.new(@fd, unix_pollin, 0)
+    usock_poll(&pfd, 1, timeout_ms)
+  end
+
+  def shutdown_both() -> Void
+    if @fd >= 0
+      _ = usock_shutdown(@fd, 2)
+    end
+  end
+
+  def close() -> Void
+    if @fd >= 0
+      _ = usock_close(@fd)
+      @fd = -1
+    end
+  end
+end
+
+def unix_connect(sock_path: String) -> UnixSocket?
+  alen: U32 = 0
+  sa_opt = build_unix_addr(sock_path, &alen)
+  if sa_opt == nil
+    return nil
+  end
+  sa = sa_opt
+  fd = usock_socket(unix_af, unix_sock_stream | unix_sock_cloexec, 0)
+  if fd < 0
+    return nil
+  end
+  if usock_connect(fd, &sa, alen) != 0
+    _ = usock_close(fd)
+    return nil
+  end
+  UnixSocket.new(fd)
+end
+
+def unix_listen(sock_path: String) -> UnixSocket?
+  alen: U32 = 0
+  sa_opt = build_unix_addr(sock_path, &alen)
+  if sa_opt == nil
+    return nil
+  end
+  sa = sa_opt
+  fd = usock_socket(unix_af, unix_sock_stream | unix_sock_cloexec, 0)
+  if fd < 0
+    return nil
+  end
+  if usock_bind(fd, &sa, alen) != 0
+    _ = usock_close(fd)
+    return nil
+  end
+  if usock_listen(fd, 4) != 0
+    _ = usock_close(fd)
+    return nil
+  end
+  UnixSocket.new(fd)
+end
+
+def unix_accept(srv: UnixSocket) -> UnixSocket?
+  if srv.fd < 0
+    return nil
+  end
+  cfd = usock_accept(srv.fd, nil, nil)
+  if cfd < 0
+    return nil
+  end
+  UnixSocket.new(cfd)
+end

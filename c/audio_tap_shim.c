@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-void *ytdc_audio_tap_open(void) {
+void *ythc_audio_tap_open(void) {
     static const pa_sample_spec ss = {
         .format = PA_SAMPLE_FLOAT32LE,
         .rate = 44100,
@@ -19,7 +19,7 @@ void *ytdc_audio_tap_open(void) {
     int err = 0;
     return pa_simple_new(
         NULL,
-        "ytdc",
+        "ythc",
         PA_STREAM_RECORD,
         "@DEFAULT_MONITOR@",
         "visualizer",
@@ -30,14 +30,14 @@ void *ytdc_audio_tap_open(void) {
     );
 }
 
-int ytdc_audio_tap_read(void *handle, float *samples, size_t count) {
+int ythc_audio_tap_read(void *handle, float *samples, size_t count) {
     if (!handle || !samples || count == 0)
         return -1;
     int err = 0;
     return pa_simple_read((pa_simple *)handle, samples, count * sizeof(float), &err);
 }
 
-void ytdc_audio_tap_close(void *handle) {
+void ythc_audio_tap_close(void *handle) {
     if (handle)
         pa_simple_free((pa_simple *)handle);
 }

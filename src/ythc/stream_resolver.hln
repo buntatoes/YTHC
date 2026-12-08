@@ -1,0 +1,156 @@
+# Stream URL resolver via yt-dlp with video ID validation and TTL caching.
+
+import "std/map" as map
+import "std/process" as process
+import "std/result" as result
+import "std/str" as str
+import "std/thread" as thread
+import "std/time" as time
+import "ythc/models"
+
+const default_stream_ttl_seconds: I64 = 1800
+
+class CmdResult
+  status: I32
+  output: String
+
+  def initialize(@status: I32, @output: String)
+  end
+end
+
+class StreamCacheEntry
+  url: String
+  fetched_at_sec: I64
+
+  def initialize(@url: String, @fetched_at_sec: I64)
+  end
+end
+
+def is_valid_video_id(id: String) -> Bool
+  if id.len < 6 or id.len > 32
+    return false
+  end
+  i: Usize = 0
+  while i < id.len
+    c = id[i]
+    ok = (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '_' or c == '-'
+    if !ok
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+class StreamResolver
+  runner: (Fn(Array[String]) -> Result[CmdResult, String])?
+  ttl_seconds: I64
+  clock: Fn() -> I64
+  cache: StrKeyMap[StreamCacheEntry]
+  mtx: Mutex
+
+  def initialize(
+    runner: (Fn(Array[String]) -> Result[CmdResult, String])? = nil,
+    ttl_seconds: I64 = default_stream_ttl_seconds,
+    clock: (Fn() -> I64)? = nil
+  )
+    @runner = runner
+    @ttl_seconds = ttl_seconds
+    if clock != nil
+      @clock = clock
+    else
+      @clock = fn() -> I64 do
+        time.monotonic_ms() / 1000
+      end
+    end
+    @cache = StrKeyMap[StreamCacheEntry].new()
+    @mtx = Mutex.new()
+  end
+
+  def resolve(track: Track) -> Result[String, String]
+    if !is_valid_video_id(track.id)
+      return Result[String, String].err("Invalid video ID: #{track.id}")
+    end
+    rfn = @runner
+    if rfn == nil
+      return Result[String, String].ok(track.watch_url())
+    end
+
+    cached = self.cached_url(track.id)
+    if cached != nil
+      return Result[String, String].ok(cached)
+    end
+
+    args = Array[String].new()
+    args.push("yt-dlp")
+    args.push("--no-playlist")
+    args.push("--no-warnings")
+    args.push("-f")
+    args.push("bestaudio/best")
+    args.push("-g")
+    args.push(track.watch_url())
+
+    rr = rfn(args)
+    match rr
+    when .err(e)
+      return Result[String, String].err("yt-dlp execution failed: #{e}")
+    when .ok(out)
+      if out.status != 0
+        detail = str.trim(out.output)
+        if detail.len > 0
+          return Result[String, String].err("yt-dlp failed: #{detail}")
+        end
+        return Result[String, String].err("yt-dlp failed")
+      end
+      lines = str.split(out.output, '\n')
+      resolved_url = ""
+      li: Usize = 0
+      while li < lines.len
+        trimmed = str.trim(lines[li])
+        if trimmed.len > 0
+          resolved_url = trimmed
+          break
+        end
+        li += 1
+      end
+      if resolved_url.len == 0
+        return Result[String, String].err("yt-dlp returned an empty stream URL")
+      end
+      self.store_cache(track.id, resolved_url)
+      return Result[String, String].ok(resolved_url)
+    end
+    Result[String, String].err("yt-dlp failed")
+  end
+
+  def clear_cache() -> Void
+    @mtx.lock()
+    @cache = StrKeyMap[StreamCacheEntry].new()
+    @mtx.unlock()
+  end
+
+  def cached_url(video_id: String) -> String?
+    @mtx.lock()
+    entry = @cache.get(video_id)
+    if entry == nil
+      @mtx.unlock()
+      return nil
+    end
+    clk = @clock
+    now = clk()
+    if (now - entry.fetched_at_sec) < @ttl_seconds
+      u = entry.url
+      @mtx.unlock()
+      return u
+    end
+    _ = @cache.remove(video_id)
+    @mtx.unlock()
+    nil
+  end
+
+  def store_cache(video_id: String, url: String) -> Void
+    @mtx.lock()
+    clk = @clock
+    @cache.set(video_id, StreamCacheEntry.new(url, clk()))
+    @mtx.unlock()
+  end
+end

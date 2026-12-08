@@ -10,21 +10,17 @@ appdir="${data}/applications"
 icondir="${data}/icons/hicolor/scalable/apps"
 
 mkdir -p "$bindir" "$appdir" "$icondir"
-install -m 755 "$root/build/ytdc" "$bindir/ytdc"
-rm -f "$appdir/ytdc.desktop"
-ln -sfn "$root/share/org.ytdc.Player.desktop" "$appdir/org.ytdc.Player.desktop"
-ln -sfn "$root/share/ytdc.svg" "$icondir/ytdc.svg"
+install -m 755 "$root/build/ythc" "$bindir/ythc"
+rm -f "$appdir/ytdc.desktop" "$appdir/org.ytdc.Player.desktop"
+ln -sfn "$root/share/org.ythc.Player.desktop" "$appdir/org.ythc.Player.desktop"
+ln -sfn "$root/share/ythc.svg" "$icondir/ythc.svg"
 
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$appdir" || true
-fi
-
-if [ -f "${data}/icons/hicolor/index.theme" ] && command -v gtk4-update-icon-cache >/dev/null 2>&1; then
-  gtk4-update-icon-cache -q "${data}/icons/hicolor" || true
 fi
 
 if command -v kbuildsycoca6 >/dev/null 2>&1; then
   kbuildsycoca6 >/dev/null 2>&1 || true
 fi
 
-printf 'Installed YTDC. Start it with: ytdc\n'
+printf 'Installed YTHC. Start it with: ythc\n'

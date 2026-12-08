@@ -1,0 +1,1137 @@
+# InnerTube API client for YouTube Music (WEB_REMIX search + TVHTML5 library browse).
+
+import "std/json" as json
+import "std/map" as map
+import "std/result" as result
+import "std/str" as str
+import "std/time" as time
+import "ythc/http"
+import "ythc/models"
+
+const innertube_search_url: String = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false"
+const innertube_browse_url: String = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false"
+const innertube_user_agent: String = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+const innertube_tv_user_agent: String = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
+const innertube_songs_filter: String = "EgWKAQIIAWoKEAMQBBAJEAoQBQ=="
+
+def j_get(obj: JsonValue, key: String) -> JsonValue
+  v = json.obj_get(obj, key)
+  if v == nil
+    return json.j_null()
+  end
+  v
+end
+
+def j_str(obj: JsonValue, key: String) -> String
+  json.obj_get_str(obj, key) ?? ""
+end
+
+def j_path(start: JsonValue, keys: Array[String]) -> JsonValue
+  cur = start
+  i: Usize = 0
+  while i < keys.len
+    cur = j_get(cur, keys[i])
+    i += 1
+  end
+  cur
+end
+
+def j_walk(node: JsonValue, visitor: Fn(JsonValue) -> Void) -> Void
+  fs = json.as_obj(node)
+  if fs != nil
+    visitor(node)
+    i: Usize = 0
+    while i < fs.len
+      j_walk(fs[i].val, visitor)
+      i += 1
+    end
+    return
+  end
+  xs = json.as_arr(node)
+  if xs != nil
+    i: Usize = 0
+    while i < xs.len
+      j_walk(xs[i], visitor)
+      i += 1
+    end
+  end
+end
+
+def str_replace_all(s: String, old_s: String, new_s: String) -> String
+  if old_s.len == 0
+    return s
+  end
+  out = ""
+  pos: Usize = 0
+  while pos < s.len
+    sub = s.slice(pos, s.len).to_string
+    found = str.index_of(sub, old_s)
+    if found == nil
+      out = out + sub
+      break
+    end
+    out = out + sub.slice(0, found).to_string + new_s
+    pos += found + old_s.len
+  end
+  out
+end
+
+def is_digits_only(s: String) -> Bool
+  if s.len == 0
+    return false
+  end
+  i: Usize = 0
+  while i < s.len
+    if s[i] < '0' or s[i] > '9'
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def is_views_or_age_text(line: String) -> Bool
+  low = str.to_lower(str.trim(line))
+  if low.len == 0
+    return false
+  end
+  # Match age pattern like "2y ago", "3 days ago"
+  if str.ends_with(low, " ago") or str.ends_with(low, "ago")
+    if low[0] >= '0' and low[0] <= '9'
+      return true
+    end
+  end
+  # Match views/plays like "785M", "1.2K views", "500 plays"
+  cleaned = low
+  if str.ends_with(cleaned, " views")
+    cleaned = str.trim(cleaned.slice(0, cleaned.len - 6).to_string)
+  elsif str.ends_with(cleaned, " plays")
+    cleaned = str.trim(cleaned.slice(0, cleaned.len - 6).to_string)
+  end
+  if cleaned.len == 0
+    return false
+  end
+  last = cleaned[cleaned.len - 1]
+  if last == 'k' or last == 'm' or last == 'b'
+    cleaned = cleaned.slice(0, cleaned.len - 1).to_string
+  end
+  if cleaned.len == 0
+    return false
+  end
+  has_digit = false
+  i: Usize = 0
+  while i < cleaned.len
+    c = cleaned[i]
+    if c >= '0' and c <= '9'
+      has_digit = true
+    elsif c != '.' and c != ','
+      return false
+    end
+    i += 1
+  end
+  has_digit
+end
+
+def parse_duration(text: String) -> I64
+  cleaned = str.trim(text)
+  if cleaned.len == 0
+    return -1
+  end
+  parts = str.split(cleaned, ':')
+  if parts.len < 2 or parts.len > 3
+    return -1
+  end
+  total: I64 = 0
+  i: Usize = 0
+  while i < parts.len
+    part = parts[i]
+    if !is_digits_only(part)
+      return -1
+    end
+    v = str.parse_i64(part)
+    if v == nil
+      return -1
+    end
+    total = total * 60 + v
+    i += 1
+  end
+  total
+end
+
+def redact_tokens_and_ws(msg: String) -> String
+  # Replace ya29.<tok> and Bearer <tok>, collapse whitespace, cap at 160 chars
+  out = Array[U8].new()
+  i: Usize = 0
+  prev_space = false
+  while i < msg.len
+    if i + 5 <= msg.len and msg.slice(i, i + 5).to_string == "ya29."
+      rep = "[redacted]"
+      ri: Usize = 0
+      while ri < rep.len
+        out.push(rep[ri])
+        ri += 1
+      end
+      i += 5
+      while i < msg.len
+        c = msg[i]
+        ok = (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '_' or c == '-'
+        if !ok
+          break
+        end
+        i += 1
+      end
+      prev_space = false
+      next
+    end
+    if i + 7 <= msg.len and msg.slice(i, i + 7).to_string == "Bearer "
+      rep = "Bearer [redacted]"
+      ri: Usize = 0
+      while ri < rep.len
+        out.push(rep[ri])
+        ri += 1
+      end
+      i += 7
+      while i < msg.len and !str.is_space(msg[i])
+        i += 1
+      end
+      prev_space = false
+      next
+    end
+    c = msg[i]
+    if str.is_space(c)
+      if !prev_space and out.len > 0
+        out.push(' ')
+        prev_space = true
+      end
+    else
+      out.push(c)
+      prev_space = false
+    end
+    i += 1
+  end
+  s = str.trim(out.as_slice.to_string)
+  if s.len > 160
+    return s.slice(0, 160).to_string
+  end
+  s
+end
+
+def safe_error_detail(body_text: String) -> String
+  parsed = json.parse(body_text)
+  match parsed
+  when .err(_)
+    return ""
+  when .ok(data)
+    if json.as_obj(data) == nil
+      return ""
+    end
+    err = j_get(data, "error")
+    msg = j_str(err, "message")
+    if msg.len == 0
+      return ""
+    end
+    return redact_tokens_and_ws(msg)
+  end
+  ""
+end
+
+def is_playlist_id_char(c: U8) -> Bool
+  (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '_' or c == '-'
+end
+
+def extract_playlist_id(input: String) -> String
+  trimmed = str.trim(input)
+  if trimmed.len == 0
+    return ""
+  end
+  # Look for ?list= or &list=
+  idx = str.index_of(trimmed, "list=")
+  if idx != nil
+    if idx == 0 or trimmed[idx - 1] == '?' or trimmed[idx - 1] == '&'
+      start = idx + 5
+      stop = start
+      while stop < trimmed.len and is_playlist_id_char(trimmed[stop])
+        stop += 1
+      end
+      if stop > start
+        return trimmed.slice(start, stop).to_string
+      end
+    end
+  end
+  if str.starts_with(trimmed, "VL") and trimmed.len > 2 and str.index_of(trimmed, " ") == nil
+    return trimmed.slice(2, trimmed.len).to_string
+  end
+  if (str.starts_with(trimmed, "PL") or str.starts_with(trimmed, "RDCLAK") or str.starts_with(trimmed, "OLAK")) and trimmed.len >= 10 and str.index_of(trimmed, " ") == nil
+    return trimmed
+  end
+  ""
+end
+
+def join_runs_text(runs: JsonValue) -> String
+  xs = json.as_arr(runs)
+  if xs == nil
+    return ""
+  end
+  acc = ""
+  i: Usize = 0
+  while i < xs.len
+    acc = acc + j_str(xs[i], "text")
+    i += 1
+  end
+  acc
+end
+
+def read_text_node(node: JsonValue) -> String
+  simple = str.trim(j_str(node, "simpleText"))
+  if simple.len > 0
+    return simple
+  end
+  str.trim(join_runs_text(j_get(node, "runs")))
+end
+
+def last_thumb_url(thumbs: JsonValue) -> String
+  xs = json.as_arr(thumbs)
+  if xs == nil or xs.len == 0
+    return ""
+  end
+  j_str(xs[xs.len - 1], "url")
+end
+
+def split_subtitle(text: String) -> Array[String]
+  norm = str_replace_all(text, " • ", "•")
+  norm = str_replace_all(norm, "•", "\n")
+  raw_parts = str.split(norm, '\n')
+  out = Array[String].new()
+  i: Usize = 0
+  while i < raw_parts.len
+    p = str.trim(raw_parts[i])
+    if p.len > 0
+      out.push(p)
+    end
+    i += 1
+  end
+  out
+end
+
+def count_from_parts(parts: Array[String]) -> I64
+  i: Usize = 0
+  while i < parts.len
+    low = str.to_lower(str.trim(parts[i]))
+    sp = str.index_of(low, " ")
+    if sp != nil and sp > 0
+      num_raw = str_replace_all(low.slice(0, sp).to_string, ",", "")
+      tail = str.trim(low.slice(sp + 1, low.len).to_string)
+      if is_digits_only(num_raw) and (tail == "song" or tail == "songs" or tail == "track" or tail == "tracks" or tail == "episode" or tail == "episodes")
+        v = str.parse_i64(num_raw)
+        if v != nil
+          return v
+        end
+      end
+    end
+    i += 1
+  end
+  -1
+end
+
+def is_playlist_type_label(part: String) -> Bool
+  low = str.to_lower(part)
+  low == "auto playlist" or low == "playlist" or low == "album" or low == "artist" or low == "podcast" or low == "episode" or low == "song" or low == "video"
+end
+
+def author_from_parts(parts: Array[String]) -> String
+  i: Usize = 0
+  while i < parts.len
+    part = parts[i]
+    i += 1
+    if part.len == 0
+      next
+    end
+    if part[0] >= '0' and part[0] <= '9'
+      next
+    end
+    if is_playlist_type_label(part)
+      next
+    end
+    if is_views_or_age_text(part)
+      next
+    end
+    return part
+  end
+  ""
+end
+
+def tile_lines(tile: JsonValue) -> Array[String]
+  lines = Array[String].new()
+  seen = StrIntMap.new()
+  ks = Array[String].new()
+  ks.push("metadata")
+  ks.push("tileMetadataRenderer")
+  ks.push("lines")
+  lines_node = j_path(tile, ks)
+  j_walk(lines_node, fn(node: JsonValue) do
+    text_obj = j_get(node, "text")
+    if json.as_obj(text_obj) == nil
+      return
+    end
+    t = read_text_node(text_obj)
+    if t.len > 0 and !seen.has(t)
+      seen.set(t, 1)
+      lines.push(t)
+    end
+  end)
+  lines
+end
+
+def playlist_from_tile(tile: JsonValue) -> Playlist?
+  k1 = Array[String].new()
+  k1.push("onSelectCommand")
+  k1.push("browseEndpoint")
+  browse_id = j_str(j_path(tile, k1), "browseId")
+  if browse_id.len == 0
+    k2 = Array[String].new()
+    k2.push("metadata")
+    k2.push("tileMetadataRenderer")
+    k2.push("title")
+    k2.push("runs")
+    runs_arr = json.as_arr(j_path(tile, k2))
+    if runs_arr != nil and runs_arr.len > 0
+      k3 = Array[String].new()
+      k3.push("navigationEndpoint")
+      k3.push("browseEndpoint")
+      browse_id = j_str(j_path(runs_arr[0], k3), "browseId")
+    end
+  end
+  if browse_id.len == 0
+    browse_id = j_str(tile, "contentId")
+  end
+  if !str.starts_with(browse_id, "VL") and !str.starts_with(browse_id, "PL") and !str.starts_with(browse_id, "LM")
+    return nil
+  end
+  kt = Array[String].new()
+  kt.push("metadata")
+  kt.push("tileMetadataRenderer")
+  kt.push("title")
+  title = read_text_node(j_path(tile, kt))
+  if title.len == 0
+    return nil
+  end
+  parts = Array[String].new()
+  tl = tile_lines(tile)
+  ti: Usize = 0
+  while ti < tl.len
+    sub = split_subtitle(tl[ti])
+    si: Usize = 0
+    while si < sub.len
+      parts.push(sub[si])
+      si += 1
+    end
+    ti += 1
+  end
+  clean_id = browse_id
+  if str.starts_with(browse_id, "VL")
+    clean_id = browse_id.slice(2, browse_id.len).to_string
+  end
+  Playlist.new(clean_id, title, count_from_parts(parts), author_from_parts(parts))
+end
+
+def playlist_from_item(item: JsonValue) -> Playlist?
+  kt = Array[String].new()
+  kt.push("title")
+  kt.push("runs")
+  title_runs = json.as_arr(j_path(item, kt))
+  if title_runs == nil or title_runs.len == 0
+    return nil
+  end
+  title = str.trim(j_str(title_runs[0], "text"))
+  kb = Array[String].new()
+  kb.push("navigationEndpoint")
+  kb.push("browseEndpoint")
+  browse_id = j_str(j_path(title_runs[0], kb), "browseId")
+  if title.len == 0 or !str.starts_with(browse_id, "VL")
+    return nil
+  end
+  ks = Array[String].new()
+  ks.push("subtitle")
+  ks.push("runs")
+  sub_runs = json.as_arr(j_path(item, ks))
+  subtitle = ""
+  author = ""
+  if sub_runs != nil
+    i: Usize = 0
+    while i < sub_runs.len
+      t = j_str(sub_runs[i], "text")
+      subtitle = subtitle + t
+      ts = str.trim(t)
+      if author.len == 0 and ts.len > 0 and ts != "•" and !(ts[0] >= '0' and ts[0] <= '9')
+        low = str.to_lower(ts)
+        if !str.ends_with(low, "song") and !str.ends_with(low, "songs") and !is_playlist_type_label(ts)
+          author = ts
+        end
+      end
+      i += 1
+    end
+  end
+  parts = split_subtitle(subtitle)
+  count = count_from_parts(parts)
+  Playlist.new(browse_id.slice(2, browse_id.len).to_string, title, count, author)
+end
+
+class StrBox
+  val: String
+  def initialize(@val: String = "")
+  end
+end
+
+def track_from_tile(tile: JsonValue) -> Track?
+  k1 = Array[String].new()
+  k1.push("onSelectCommand")
+  k1.push("watchEndpoint")
+  video_id = j_str(j_path(tile, k1), "videoId")
+  if video_id.len == 0
+    video_id = j_str(tile, "contentId")
+  end
+  if video_id.len == 0
+    return nil
+  end
+  kt = Array[String].new()
+  kt.push("metadata")
+  kt.push("tileMetadataRenderer")
+  kt.push("title")
+  title = read_text_node(j_path(tile, kt))
+  if title.len == 0
+    return nil
+  end
+
+  dur_box = StrBox.new("")
+  j_walk(tile, fn(node: JsonValue) do
+    if dur_box.val.len > 0
+      return
+    end
+    kd = Array[String].new()
+    kd.push("thumbnailOverlayTimeStatusRenderer")
+    kd.push("text")
+    t = read_text_node(j_path(node, kd))
+    if t.len > 0
+      dur_box.val = t
+    end
+  end)
+  duration_text = dur_box.val
+
+  artist_parts = Array[String].new()
+  tl = tile_lines(tile)
+  ti: Usize = 0
+  while ti < tl.len
+    line = tl[ti]
+    ti += 1
+    if parse_duration(line) >= 0 or is_views_or_age_text(line)
+      next
+    end
+    artist_parts.push(line)
+  end
+  if artist_parts.len == 0
+    km = Array[String].new()
+    km.push("onLongPressCommand")
+    km.push("showMenuCommand")
+    km.push("subtitle")
+    sub = read_text_node(j_path(tile, km))
+    sp = split_subtitle(sub)
+    si: Usize = 0
+    while si < sp.len
+      if sp[si].len > 0 and !str.starts_with(sp[si], "@")
+        artist_parts.push(sp[si])
+      end
+      si += 1
+    end
+  end
+  artist = str.join(artist_parts, ", ")
+  kth = Array[String].new()
+  kth.push("header")
+  kth.push("tileHeaderRenderer")
+  kth.push("thumbnail")
+  kth.push("thumbnails")
+  thumb_url = last_thumb_url(j_path(tile, kth))
+  Track.new(video_id, title, artist, "", parse_duration(duration_text), thumb_url)
+end
+
+def is_type_noise(text: String) -> Bool
+  text == "Song" or text == "Video" or text == "Episode" or text == "Podcast"
+end
+
+def split_runs(runs: Array[JsonValue]) -> Array[Array[JsonValue]]
+  segments = Array[Array[JsonValue]].new()
+  segments.push(Array[JsonValue].new())
+  i: Usize = 0
+  while i < runs.len
+    r = runs[i]
+    if str.trim(j_str(r, "text")) == "•"
+      segments.push(Array[JsonValue].new())
+    else
+      segments[segments.len - 1].push(r)
+    end
+    i += 1
+  end
+  non_empty = Array[Array[JsonValue]].new()
+  si: Usize = 0
+  while si < segments.len
+    if segments[si].len > 0
+      non_empty.push(segments[si])
+    end
+    si += 1
+  end
+  non_empty
+end
+
+class ExtractedMeta
+  artist: String
+  album: String
+  duration: I64
+
+  def initialize(@artist: String, @album: String, @duration: I64)
+  end
+end
+
+def extract_metadata(runs: JsonValue) -> ExtractedMeta
+  duration_out: I64 = -1
+  album_out = ""
+  xs = json.as_arr(runs)
+  if xs == nil
+    return ExtractedMeta.new("", "", -1)
+  end
+  segments = split_runs(xs)
+  artists = Array[String].new()
+  seen_artists = StrIntMap.new()
+
+  si: Usize = 0
+  while si < segments.len
+    seg = segments[si]
+    si += 1
+    text = str.trim(join_runs_text(json.j_arr(seg)))
+    if text.len == 0
+      next
+    end
+    parsed_dur = parse_duration(text)
+    if parsed_dur >= 0
+      duration_out = parsed_dur
+      next
+    end
+    page_type = ""
+    has_nav = false
+    ri: Usize = 0
+    while ri < seg.len
+      run = seg[ri]
+      if json.obj_get(run, "navigationEndpoint") != nil
+        has_nav = true
+      end
+      kp = Array[String].new()
+      kp.push("navigationEndpoint")
+      kp.push("browseEndpoint")
+      kp.push("browseEndpointContextSupportedConfigs")
+      kp.push("browseEndpointContextMusicConfig")
+      pt = j_str(j_path(run, kp), "pageType")
+      if pt.len > 0 and page_type.len == 0
+        page_type = pt
+      end
+      ri += 1
+    end
+
+    if page_type == "MUSIC_PAGE_TYPE_ARTIST"
+      if !seen_artists.has(text)
+        seen_artists.set(text, 1)
+        artists.push(text)
+      end
+    elsif page_type == "MUSIC_PAGE_TYPE_ALBUM"
+      if album_out.len == 0
+        album_out = text
+      end
+    else
+      if is_type_noise(text) or is_views_or_age_text(text)
+        next
+      end
+      if artists.len == 0 and has_nav
+        if !seen_artists.has(text)
+          seen_artists.set(text, 1)
+          artists.push(text)
+        end
+      end
+    end
+  end
+
+  if artists.len == 0
+    si = 0
+    while si < segments.len
+      t = str.trim(join_runs_text(json.j_arr(segments[si])))
+      if t.len > 0 and !is_type_noise(t) and parse_duration(t) < 0
+        artists.push(t)
+        break
+      end
+      si += 1
+    end
+  end
+
+  ExtractedMeta.new(str.join(artists, ", "), album_out, duration_out)
+end
+
+def extract_video_id(renderer: JsonValue) -> String
+  id = j_str(j_get(renderer, "playlistItemData"), "videoId")
+  if id.len > 0
+    return id
+  end
+  ko = Array[String].new()
+  ko.push("overlay")
+  ko.push("musicItemThumbnailOverlayRenderer")
+  ko.push("content")
+  ko.push("musicPlayButtonRenderer")
+  ko.push("playNavigationEndpoint")
+  ko.push("watchEndpoint")
+  id = j_str(j_path(renderer, ko), "videoId")
+  if id.len > 0
+    return id
+  end
+  cols = json.as_arr(j_get(renderer, "flexColumns"))
+  if cols != nil and cols.len > 0
+    kr = Array[String].new()
+    kr.push("musicResponsiveListItemFlexColumnRenderer")
+    kr.push("text")
+    kr.push("runs")
+    runs = json.as_arr(j_path(cols[0], kr))
+    if runs != nil and runs.len > 0
+      kw = Array[String].new()
+      kw.push("navigationEndpoint")
+      kw.push("watchEndpoint")
+      return j_str(j_path(runs[0], kw), "videoId")
+    end
+  end
+  ""
+end
+
+def parse_list_item(renderer: JsonValue) -> Track?
+  video_id = extract_video_id(renderer)
+  if video_id.len == 0
+    return nil
+  end
+  cols = json.as_arr(j_get(renderer, "flexColumns"))
+  if cols == nil or cols.len == 0
+    return nil
+  end
+  kr = Array[String].new()
+  kr.push("musicResponsiveListItemFlexColumnRenderer")
+  kr.push("text")
+  kr.push("runs")
+  title_runs = j_path(cols[0], kr)
+  title = str.trim(join_runs_text(title_runs))
+  if title.len == 0
+    return nil
+  end
+
+  artist = ""
+  album = ""
+  duration_seconds: I64 = -1
+  if cols.len > 1
+    meta_runs = j_path(cols[1], kr)
+    meta = extract_metadata(meta_runs)
+    artist = meta.artist
+    album = meta.album
+    duration_seconds = meta.duration
+  end
+
+  if duration_seconds < 0
+    fixed_cols = json.as_arr(j_get(renderer, "fixedColumns"))
+    if fixed_cols != nil
+      fi: Usize = 0
+      while fi < fixed_cols.len
+        kf = Array[String].new()
+        kf.push("musicResponsiveListItemFixedColumnRenderer")
+        kf.push("text")
+        ftxt = read_text_node(j_path(fixed_cols[fi], kf))
+        pd = parse_duration(ftxt)
+        if pd >= 0
+          duration_seconds = pd
+          break
+        end
+        fi += 1
+      end
+    end
+  end
+
+  kth = Array[String].new()
+  kth.push("thumbnail")
+  kth.push("musicThumbnailRenderer")
+  kth.push("thumbnail")
+  kth.push("thumbnails")
+  thumb_url = last_thumb_url(j_path(renderer, kth))
+  Track.new(video_id, title, artist, album, duration_seconds, thumb_url)
+end
+
+def web_remix_context() -> JsonValue
+  c_fields = Array[JsonField].new()
+  c_fields.push(JsonField.new("clientName", json.j_str("WEB_REMIX")))
+  c_fields.push(JsonField.new("clientVersion", json.j_str("1.20250115.01.00")))
+  c_fields.push(JsonField.new("hl", json.j_str("en")))
+  c_fields.push(JsonField.new("gl", json.j_str("US")))
+  root = Array[JsonField].new()
+  root.push(JsonField.new("client", json.j_obj(c_fields)))
+  json.j_obj(root)
+end
+
+def tv_context() -> JsonValue
+  c_fields = Array[JsonField].new()
+  c_fields.push(JsonField.new("clientName", json.j_str("TVHTML5")))
+  c_fields.push(JsonField.new("clientVersion", json.j_str("7.20241113.14.00")))
+  c_fields.push(JsonField.new("hl", json.j_str("en")))
+  c_fields.push(JsonField.new("gl", json.j_str("US")))
+  root = Array[JsonField].new()
+  root.push(JsonField.new("client", json.j_obj(c_fields)))
+  root.push(JsonField.new("user", json.j_obj(Array[JsonField].new())))
+  json.j_obj(root)
+end
+
+class InnerTubeClient
+  http_post: Fn(String, String, StrMap) -> Result[HttpRes, String]
+  authorization: (Fn() -> Result[String, String])?
+
+  def initialize(
+    http_post: (Fn(String, String, StrMap) -> Result[HttpRes, String])? = nil,
+    authorization: (Fn() -> Result[String, String])? = nil
+  )
+    if http_post != nil
+      @http_post = http_post
+    else
+      @http_post = fn(u: String, b: String, h: StrMap) -> Result[HttpRes, String] do
+        default_http_post(u, b, h)
+      end
+    end
+    @authorization = authorization
+  end
+
+  def build_headers(tv: Bool = false) -> StrMap
+    hdrs = StrMap.new()
+    hdrs.set("Content-Type", "application/json")
+    if tv
+      hdrs.set("User-Agent", innertube_tv_user_agent)
+    else
+      hdrs.set("User-Agent", innertube_user_agent)
+    end
+    hdrs.set("Origin", "https://music.youtube.com")
+    hdrs.set("Referer", "https://music.youtube.com/")
+    if !tv
+      return hdrs
+    end
+    auth_fn = @authorization
+    if auth_fn == nil
+      return hdrs
+    end
+    tr = auth_fn()
+    match tr
+    when .ok(tok)
+      if tok.len > 0
+        hdrs.set("Authorization", tok)
+        hdrs.set("X-Goog-Request-Time", "#{time.now_ms() / 1000}")
+      end
+    when .err(_)
+      return hdrs
+    end
+    hdrs
+  end
+
+  def post_json_raw(url: String, json_body: String, tv: Bool) -> Result[String, String]
+    hp = @http_post
+    r = hp(url, json_body, self.build_headers(tv))
+    match r
+    when .err(e)
+      return Result[String, String].err("InnerTube network error: #{e}")
+    when .ok(resp)
+      if resp.status_code < 200 or resp.status_code > 299
+        detail = safe_error_detail(resp.body)
+        msg = resp.status_message
+        if detail.len > 0
+          msg = "#{resp.status_message}: #{detail}"
+        end
+        return Result[String, String].err("InnerTube HTTP #{resp.status_code}: #{msg}")
+      end
+      return Result[String, String].ok(resp.body)
+    end
+    Result[String, String].err("InnerTube request failed")
+  end
+
+  def post_json(url: String, payload: JsonValue, tv: Bool) -> Result[JsonValue, String]
+    raw = self.post_json_raw(url, json.stringify(payload), tv)?
+    parsed = json.parse(raw)
+    match parsed
+    when .err(e)
+      return Result[JsonValue, String].err("Invalid InnerTube JSON response: #{e}")
+    when .ok(jv)
+      return Result[JsonValue, String].ok(jv)
+    end
+    Result[JsonValue, String].err("Invalid InnerTube JSON response")
+  end
+
+  def parse_search_response(data: JsonValue) -> Array[Track]
+    kt = Array[String].new()
+    kt.push("contents")
+    kt.push("tabbedSearchResultsRenderer")
+    kt.push("tabs")
+    tabs = json.as_arr(j_path(data, kt))
+    if tabs == nil or tabs.len == 0
+      return Array[Track].new()
+    end
+    ks = Array[String].new()
+    ks.push("tabRenderer")
+    ks.push("content")
+    ks.push("sectionListRenderer")
+    ks.push("contents")
+    sections = json.as_arr(j_path(tabs[0], ks))
+    if sections == nil
+      return Array[Track].new()
+    end
+    seen = StrIntMap.new()
+    tracks = Array[Track].new()
+    si: Usize = 0
+    while si < sections.len
+      shelf = j_get(sections[si], "musicShelfRenderer")
+      si += 1
+      if json.as_obj(shelf) == nil
+        next
+      end
+      items = json.as_arr(j_get(shelf, "contents"))
+      if items == nil
+        next
+      end
+      ii: Usize = 0
+      while ii < items.len
+        renderer = j_get(items[ii], "musicResponsiveListItemRenderer")
+        ii += 1
+        if json.as_obj(renderer) == nil
+          next
+        end
+        tr_opt = parse_list_item(renderer)
+        if tr_opt != nil
+          if !seen.has(tr_opt.id)
+            seen.set(tr_opt.id, 1)
+            tracks.push(tr_opt)
+          end
+        end
+      end
+    end
+    tracks
+  end
+
+  def search(query: String, songs_only: Bool = false) -> Result[Array[Track], String]
+    cleaned = str.trim(query)
+    if cleaned.len == 0
+      return Result[Array[Track], String].ok(Array[Track].new())
+    end
+    fields = Array[JsonField].new()
+    fields.push(JsonField.new("context", web_remix_context()))
+    fields.push(JsonField.new("query", json.j_str(cleaned)))
+    if songs_only
+      fields.push(JsonField.new("params", json.j_str(innertube_songs_filter)))
+    end
+    data = self.post_json(innertube_search_url, json.j_obj(fields), false)?
+    Result[Array[Track], String].ok(self.parse_search_response(data))
+  end
+
+  def parse_playlists(data: JsonValue) -> Array[Playlist]
+    found = Array[Playlist].new()
+    j_walk(data, fn(node: JsonValue) do
+      two_row = j_get(node, "musicTwoRowItemRenderer")
+      if json.as_obj(two_row) != nil
+        p1 = playlist_from_item(two_row)
+        if p1 != nil
+          found.push(p1)
+        end
+      end
+      tile = j_get(node, "tileRenderer")
+      if json.as_obj(tile) != nil
+        p2 = playlist_from_tile(tile)
+        if p2 != nil
+          found.push(p2)
+        end
+      end
+    end)
+    found
+  end
+
+  def parse_tracks(data: JsonValue) -> Array[Track]
+    found = Array[Track].new()
+    j_walk(data, fn(node: JsonValue) do
+      list_item = j_get(node, "musicResponsiveListItemRenderer")
+      if json.as_obj(list_item) != nil
+        t1 = parse_list_item(list_item)
+        if t1 != nil
+          found.push(t1)
+        end
+      end
+      tile = j_get(node, "tileRenderer")
+      if json.as_obj(tile) != nil
+        t2 = track_from_tile(tile)
+        if t2 != nil
+          found.push(t2)
+        end
+      end
+    end)
+    found
+  end
+
+  def continuation_value(data: JsonValue, key: String) -> String
+    tok_box = StrBox.new("")
+    j_walk(data, fn(node: JsonValue) do
+      if tok_box.val.len > 0
+        return
+      end
+      found = j_str(j_get(node, key), "continuation")
+      if found.len > 0
+        tok_box.val = found
+      end
+    end)
+    tok_box.val
+  end
+
+  def browse_uri(continuation: String) -> String
+    enc = url_encode_component(continuation)
+    "#{innertube_browse_url}&ctoken=#{enc}&continuation=#{enc}&type=next"
+  end
+
+  def collect_browse(browse_id: String, tv: Bool, on_page: Fn(JsonValue) -> Usize) -> Result[Bool, String]
+    ctx = web_remix_context()
+    if tv
+      ctx = tv_context()
+    end
+    init_fields = Array[JsonField].new()
+    init_fields.push(JsonField.new("context", ctx))
+    init_fields.push(JsonField.new("browseId", json.j_str(browse_id)))
+    data = self.post_json(innertube_browse_url, json.j_obj(init_fields), tv)?
+
+    seen_tokens = StrIntMap.new()
+    content_pages: Usize = 0
+    reloads: Usize = 0
+
+    while true
+      batch_count = on_page(data)
+      reload_tok = self.continuation_value(data, "reloadContinuationData")
+      if batch_count == 0 and reloads < 2 and reload_tok.len > 0 and !seen_tokens.has(reload_tok)
+        seen_tokens.set(reload_tok, 1)
+        reloads += 1
+        cf = Array[JsonField].new()
+        cf.push(JsonField.new("context", ctx))
+        data = self.post_json(self.browse_uri(reload_tok), json.j_obj(cf), tv)?
+        next
+      end
+
+      if content_pages >= 40
+        break
+      end
+
+      next_tok = self.continuation_value(data, "nextContinuationData")
+      if next_tok.len == 0 or seen_tokens.has(next_tok)
+        break
+      end
+      seen_tokens.set(next_tok, 1)
+      content_pages += 1
+      cf = Array[JsonField].new()
+      cf.push(JsonField.new("context", ctx))
+      data = self.post_json(self.browse_uri(next_tok), json.j_obj(cf), tv)?
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def library_playlists() -> Result[Array[Playlist], String]
+    auth_fn = @authorization
+    if auth_fn == nil
+      return Result[Array[Playlist], String].err("Sign in to see your playlists.")
+    end
+    tok = auth_fn()?
+    if tok.len == 0
+      return Result[Array[Playlist], String].err("Sign in to see your playlists.")
+    end
+
+    collected = Array[Playlist].new()
+    self_ref = self
+    _ = self.collect_browse("FEmusic_liked_playlists", true, fn(data: JsonValue) -> Usize do
+      batch = self_ref.parse_playlists(data)
+      i: Usize = 0
+      while i < batch.len
+        collected.push(batch[i])
+        i += 1
+      end
+      batch.len
+    end)?
+
+    seen = StrIntMap.new()
+    unique = Array[Playlist].new()
+    i: Usize = 0
+    while i < collected.len
+      pl = collected[i]
+      if !seen.has(pl.id)
+        seen.set(pl.id, 1)
+        unique.push(pl)
+      end
+      i += 1
+    end
+    Result[Array[Playlist], String].ok(unique)
+  end
+
+  def playlist_tracks(playlist_id: String, on_batch: (Fn(Array[Track]) -> Void)? = nil) -> Result[Array[Track], String]
+    browse_id = playlist_id
+    if !str.starts_with(playlist_id, "VL")
+      browse_id = "VL#{playlist_id}"
+    end
+    collected = Array[Track].new()
+    seen_ids = StrIntMap.new()
+    signed_in = false
+    auth_fn = @authorization
+    if auth_fn != nil
+      ar = auth_fn()
+      match ar
+      when .ok(t)
+        signed_in = t.len > 0
+      when .err(_)
+        signed_in = false
+      end
+    end
+
+    self_ref = self
+    if signed_in
+      _ = self.collect_browse(browse_id, true, fn(data: JsonValue) -> Usize do
+        batch = Array[Track].new()
+        parsed = self_ref.parse_tracks(data)
+        pi: Usize = 0
+        while pi < parsed.len
+          tr = parsed[pi]
+          if !seen_ids.has(tr.id)
+            seen_ids.set(tr.id, 1)
+            collected.push(tr)
+            batch.push(tr)
+          end
+          pi += 1
+        end
+        if batch.len > 0 and on_batch != nil
+          on_batch(batch)
+        end
+        batch.len
+      end)?
+    end
+
+    if collected.len == 0
+      _ = self.collect_browse(browse_id, false, fn(data: JsonValue) -> Usize do
+        batch = Array[Track].new()
+        parsed = self_ref.parse_tracks(data)
+        pi: Usize = 0
+        while pi < parsed.len
+          tr = parsed[pi]
+          if !seen_ids.has(tr.id)
+            seen_ids.set(tr.id, 1)
+            collected.push(tr)
+            batch.push(tr)
+          end
+          pi += 1
+        end
+        if batch.len > 0 and on_batch != nil
+          on_batch(batch)
+        end
+        batch.len
+      end)?
+    end
+
+    Result[Array[Track], String].ok(collected)
+  end
+end

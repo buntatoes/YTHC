@@ -1,0 +1,827 @@
+# Comprehensive unit, integration, DSP, and UI layout/rendering smoke tests for YTHC.
+
+import "std/fs" as fs
+import "std/json" as json
+import "std/map" as map
+import "std/math" as math
+import "std/path" as path
+import "std/process" as process
+import "std/rand" as rand
+import "std/result" as result
+import "std/str" as str
+import "std/test" as t
+import "std/thread" as thread
+import "std/time" as time
+import "win/events"
+import "gfx/color"
+import "gfx/font"
+import "gfx/canvas"
+import "ythc/art_cache"
+import "ythc/auth" as auth
+import "ythc/controller"
+import "ythc/http"
+import "ythc/innertube" as innertube
+import "ythc/models"
+import "ythc/mpris"
+import "ythc/mpv_player"
+import "ythc/platform" as platform
+import "ythc/queue"
+import "ythc/stream_resolver"
+import "ythc/ui"
+import "ythc/unix_sock"
+import "ythc/visualizer" as visualizer
+
+extern "C" def yt_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def yt_free(ptr: Ptr[U8]?) -> Void = "free"
+
+class IntBox
+  val: I32
+  def init(val: I32 = 0) -> Void
+    @val = val
+  end
+end
+
+class I64Box
+  val: I64
+  def init(val: I64 = 0) -> Void
+    @val = val
+  end
+end
+
+class F64Box
+  val: F64
+  def init(val: F64 = 0.0) -> Void
+    @val = val
+  end
+end
+
+class StrBox
+  val: String
+  def init(val: String = "") -> Void
+    @val = val
+  end
+end
+
+class StateBox
+  val: PlaybackState
+  def init(val: PlaybackState = PlaybackState.stopped) -> Void
+    @val = val
+  end
+end
+
+def make_temp_dir(tag: String) -> String
+  tok = rand.hex_token(4)
+  hex_id = "00000000"
+  match tok
+  when .ok(s)
+    hex_id = s
+  when .err(_)
+    hex_id = "00000000"
+  end
+  p = path.join(fs.temp_dir(), "ythc-test-#{tag}-#{process.pid()}-#{hex_id}")
+  _ = fs.mkdir_all(p)
+  p
+end
+
+def test_models_and_duration() -> Void
+  t.assert_eq_str(platform.app_version, "0.2.0", "app_version")
+  tr = Track.new("dQw4w9WgXcQ", "Never Gonna Give You Up", "", "Whenever You Need Somebody", 213)
+  t.assert_eq_str(tr.artist, "Unknown Artist", "default artist")
+  t.assert_eq_str(tr.watch_url(), "https://music.youtube.com/watch?v=dQw4w9WgXcQ", "watch_url")
+  t.assert_eq_str(tr.formatted_duration(), "3:33", "3:33 duration")
+  t.assert_eq_str(format_duration(3661), "1:01:01", "H:MM:SS duration")
+  t.assert_eq_str(format_duration(-1), "--:--", "unknown duration")
+end
+
+def test_platform_mpv_and_themes() -> Void
+  cmd = mpv_command("/tmp/test.sock")
+  has_novid = false
+  has_ao = false
+  has_ipc = false
+  i: Usize = 0
+  while i < cmd.len
+    if cmd[i] == "--no-video"
+      has_novid = true
+    elsif cmd[i] == "--ao=pipewire,pulse,alsa"
+      has_ao = true
+    elsif cmd[i] == "--input-ipc-server=/tmp/test.sock"
+      has_ipc = true
+    end
+    i += 1
+  end
+  t.assert(has_novid, "mpv --no-video")
+  t.assert(has_ao, "mpv --ao=pipewire,pulse,alsa")
+  t.assert(has_ipc, "mpv --input-ipc-server")
+
+  dir = make_temp_dir("theme")
+  defer fs.remove_all(dir)
+
+  theme_file = path.join(dir, "colors.toml")
+  toml_body = "mode = \"dark\"\naccent = \"#81a1c1\"\nselection = \"#434c5e\"\nbg = #2e3440 # nord\ndarker_background = \"#191c23\"\nlighter_background = \"#3b4252\"\nforeground = '#d8dee9'\nlight_foreground = \"#adb5c4\"\ncyan = \"#88c0d0\"\n"
+  t.assert(fs.write_file(theme_file, toml_body), "write omarchy theme")
+
+  th = load_omarchy_theme(theme_file)
+  t.assert(!th.light, "omarchy dark theme")
+  t.assert_eq_str(th.accent, "#81a1c1", "omarchy accent")
+  t.assert_eq_str(th.background, "#2e3440", "omarchy bg")
+  t.assert_eq_str(th.surface, "#3b4252", "omarchy surface")
+  t.assert_eq_str(th.darker_background, "#191c23", "omarchy darker_background")
+  t.assert_eq_str(th.border, "#434c5e", "omarchy border")
+  t.assert_eq_str(th.foreground, "#d8dee9", "omarchy fg")
+  t.assert_eq_str(th.muted, "#adb5c4", "omarchy muted")
+  t.assert_eq_str(th.accent_secondary, "#88c0d0", "omarchy cyan")
+
+  t.assert_eq_str(compute_accent_foreground("#ffd60a"), "#111111", "bright accent fg")
+  t.assert_eq_str(compute_accent_foreground("#112233"), "#ffffff", "dark accent fg")
+
+  kde_file = path.join(dir, "kdeglobals")
+  kde_body = "[Colors:Window]\nBackgroundNormal=35,38,41\nForegroundNormal=239,240,241\nForegroundInactive=161,169,177\n[Colors:View]\nBackgroundNormal=27,30,32\n[Colors:Selection]\nBackgroundNormal=61,174,233\n"
+  t.assert(fs.write_file(kde_file, kde_body), "write kdeglobals")
+  kde_th = ThemeColors.new()
+  t.assert(load_kde_theme(kde_th, kde_file), "parse kdeglobals")
+  t.assert(!kde_th.light, "kde dark")
+  t.assert_eq_str(kde_th.background, "#1b1e20", "kde view bg")
+  t.assert_eq_str(kde_th.surface, "#232629", "kde window bg")
+  t.assert_eq_str(kde_th.accent, "#3daee9", "kde accent")
+
+  portal_th = resolve_desktop_theme(2, true, 0.2, 0.5, 0.9, path.join(dir, "missing.toml"), path.join(dir, "missing_kde"))
+  t.assert(portal_th.light, "portal light")
+  t.assert_eq_str(portal_th.accent, "#3380e6", "portal accent")
+
+  fallback = load_omarchy_theme(path.join(dir, "missing.toml"))
+  t.assert(!fallback.light, "fallback dark")
+  t.assert_eq_str(fallback.accent, "#f43f5e", "fallback accent")
+end
+
+def test_playback_queue_navigation_and_shuffle() -> Void
+  t1 = Track.new("id111111", "One")
+  t2 = Track.new("id222222", "Two")
+  t3 = Track.new("id333333", "Three")
+
+  q = PlaybackQueue.new()
+  t.assert(q.empty(), "queue starts empty")
+  t.assert_eq(q.append(t1), 0.to_usize, "append 1")
+  t.assert_eq_i64(q.current_index(), 0, "index 0")
+  t.assert_eq(q.append(t2), 1.to_usize, "append 2")
+  t.assert_eq(q.append(t3), 2.to_usize, "append 3")
+
+  n1 = q.next_track(false)
+  t.assert(n1 != nil and n1.id == "id222222", "next -> id222222")
+  n2 = q.next_track(false)
+  t.assert(n2 != nil and n2.id == "id333333", "next -> id333333")
+  t.assert(q.next_track(false) == nil, "repeat none stops at end")
+
+  t.assert(q.cycle_repeat_mode() == RepeatMode.all, "cycle -> all")
+  n3 = q.next_track(false)
+  t.assert(n3 != nil and n3.id == "id111111", "repeat all wraps")
+  p1 = q.previous_track()
+  t.assert(p1 != nil and p1.id == "id333333", "previous wraps under repeat all")
+
+  t.assert(q.cycle_repeat_mode() == RepeatMode.one, "cycle -> one")
+  p2 = q.play_at(0)
+  t.assert(p2 != nil and p2.id == "id111111", "play_at 0")
+  r1 = q.next_track(false)
+  t.assert(r1 != nil and r1.id == "id111111", "repeat one repeats auto")
+  r2 = q.next_track(true)
+  t.assert(r2 != nil and r2.id == "id222222", "repeat one advances manual")
+  p3 = q.play_at(2)
+  t.assert(p3 != nil and p3.id == "id333333", "play_at 2")
+  t.assert(q.next_track(true) == nil, "repeat one stops manual at end")
+
+  rem = q.remove_at(0)
+  t.assert(rem != nil and rem.id == "id111111", "remove_at 0")
+  t.assert_eq(q.size(), 2.to_usize, "size 2")
+  q.clear()
+  t.assert(q.empty(), "cleared")
+
+  # Shuffle preservation and restoration
+  init_list = Array[Track].new()
+  init_list.push(Track.new("t1111111", "Track 1"))
+  init_list.push(Track.new("t2222222", "Track 2"))
+  init_list.push(Track.new("t3333333", "Track 3"))
+  init_list.push(Track.new("t4444444", "Track 4"))
+  init_list.push(Track.new("t5555555", "Track 5"))
+  sq = PlaybackQueue.new(init_list, 42)
+
+  c1 = sq.play_at(2)
+  t.assert(c1 != nil and c1.id == "t3333333", "select track 3")
+  t.assert(sq.toggle_shuffle(), "enable shuffle")
+  t.assert(sq.shuffle(), "shuffle enabled")
+  t.assert_eq_i64(sq.current_index(), 0, "shuffled keeps active at 0")
+  c2 = sq.current_track()
+  t.assert(c2 != nil and c2.id == "t3333333", "active track preserved")
+  t.assert_eq(sq.size(), 5.to_usize, "shuffle preserves count")
+
+  t.assert(!sq.toggle_shuffle(), "disable shuffle")
+  restored = sq.tracks()
+  t.assert_eq(restored.len, 5.to_usize, "restored len")
+  t.assert_eq_str(restored[0].id, "t1111111", "restored order[0]")
+  t.assert_eq_str(restored[2].id, "t3333333", "restored order[2]")
+  t.assert_eq_i64(sq.current_index(), 2, "restored index 2")
+
+  t.assert(sq.toggle_shuffle(), "re-enable shuffle")
+  rep_list = Array[Track].new()
+  rep_list.push(Track.new("a1111111", "A1"))
+  rep_list.push(Track.new("a2222222", "A2"))
+  rep_list.push(Track.new("a3333333", "A3"))
+  rep_list.push(Track.new("a4444444", "A4"))
+  sq.replace_all(rep_list, 2)
+  t.assert_eq_i64(sq.current_index(), 0, "replace_all while shuffled keeps clicked at 0")
+  c3 = sq.current_track()
+  t.assert(c3 != nil and c3.id == "a3333333", "a3 at slot 0")
+  t.assert(sq.replace_track_by_id("a3333333", Track.new("a9999999", "A3 Replacement")), "replace_track_by_id")
+  c4 = sq.current_track()
+  t.assert(c4 != nil and c4.id == "a9999999", "replaced active track")
+  t.assert(!sq.toggle_shuffle(), "unshuffle after replacement")
+  t.assert_eq_str(sq.tracks()[2].id, "a9999999", "original_order updated too")
+end
+
+def test_auth_config_session_and_device_flow() -> Void
+  dir = make_temp_dir("auth")
+  defer fs.remove_all(dir)
+
+  def_res = load_client_config("", dir)
+  match def_res
+  when .ok(dc)
+    t.assert_eq_str(dc.client_id, auth.default_oauth_client_id, "default oauth client id")
+  when .err(e)
+    t.fail("default client config failed: #{e}")
+  end
+
+  custom_cfg_path = path.join(dir, "oauth-client.json")
+  t.assert(fs.write_file(custom_cfg_path, "{\"client_id\":\"abc\",\"client_secret\":\"xyz\"}"), "write custom cfg")
+  # 0644 == 420
+  _ = fs.chmod(custom_cfg_path, 420)
+  bad_res = load_client_config(custom_cfg_path, dir)
+  match bad_res
+  when .ok(_)
+    t.fail("expected insecure permission error")
+  when .err(_)
+    t.assert(true, "rejected world-readable oauth-client.json")
+  end
+
+  # 0600 == 384
+  _ = fs.chmod(custom_cfg_path, 384)
+  ok_res = load_client_config(custom_cfg_path, dir)
+  custom_cfg = ClientConfig.new("", "")
+  match ok_res
+  when .ok(cc)
+    custom_cfg = cc
+    t.assert_eq_str(cc.client_id, "abc", "custom client_id")
+    t.assert_eq_str(cc.client_secret, "xyz", "custom client_secret")
+  when .err(e)
+    t.fail("load custom cfg failed: #{e}")
+  end
+
+  store = SessionStore.new("", dir)
+  _ = store.save(TokenSnapshot.new("acc1", "ref1", 1000, "Bearer"))
+  t.assert_eq_i64((ythc_file_mode(store.file_path.cstr) & 63).to_i64, 0, "session.json mode 0600")
+
+  fake_now = I64Box.new(980)
+  refresh_calls = IntBox.new(0)
+  flow = DeviceFlow.new(
+    custom_cfg,
+    fn(url: String, body_data: String, _hdrs: StrMap) -> Result[HttpRes, String] do
+      if url == auth.oauth_device_url
+        return Result[HttpRes, String].ok(HttpRes.new(200, "{\"user_code\":\"ABCD-1234\",\"verification_url\":\"https://www.google.com/device\",\"device_code\":\"dev1\",\"expires_in\":600,\"interval\":5}", "OK"))
+      end
+      if str.contains(body_data, "grant_type=refresh_token")
+        refresh_calls.val += 1
+        return Result[HttpRes, String].ok(HttpRes.new(200, "{\"access_token\":\"acc2\",\"expires_in\":3600,\"token_type\":\"Bearer\"}", "OK"))
+      end
+      Result[HttpRes, String].ok(HttpRes.new(400, "{\"error\":\"authorization_pending\"}", "Bad Request"))
+    end,
+    fn() -> I64 do
+      fake_now.val
+    end
+  )
+
+  t.assert(is_allowed_oauth_url("https://accounts.google.com/o/oauth2/device/usercode"), "allow accounts.google.com")
+  t.assert(!is_allowed_oauth_url("https://evil.example.com/phish"), "reject untrusted oauth url")
+
+  prompt_r = flow.start()
+  match prompt_r
+  when .err(e)
+    t.fail("device flow start failed: #{e}")
+  when .ok(prompt)
+    t.assert_eq_str(prompt.user_code, "ABCD-1234", "user_code")
+    t.assert_eq_str(prompt.verification_url, "https://www.google.com/device?user_code=ABCD-1234", "verification_url")
+    pr = flow.poll(prompt)
+    match pr
+    when .ok(res_p)
+      t.assert(res_p.outcome == PollOutcome.pending, "pending poll")
+    when .err(e)
+      t.fail("poll failed: #{e}")
+    end
+  end
+
+  session = AuthSession.new(store, flow, fn() -> I64 do
+    fake_now.val
+  end)
+  t.assert(session.signed_in(), "session signed in")
+  ah = session.authorization_header()
+  match ah
+  when .ok(hdr)
+    t.assert_eq_str(hdr, "Bearer acc2", "refreshed header")
+  when .err(e)
+    t.fail("auth header refresh failed: #{e}")
+  end
+  t.assert_eq_i64(refresh_calls.val.to_i64, 1, "refresh called once")
+
+  reloaded = TokenSnapshot.new()
+  lr = store.load(reloaded)
+  match lr
+  when .ok(ok)
+    t.assert(ok, "reloaded session")
+    t.assert_eq_str(reloaded.access_token, "acc2", "reloaded access_token")
+    t.assert_eq_str(reloaded.refresh_token, "ref1", "reloaded refresh_token")
+  when .err(e)
+    t.fail("reload session failed: #{e}")
+  end
+end
+
+def test_innertube_parsing_and_pagination() -> Void
+  t.assert_eq_i64(parse_duration("3:45"), 225, "3:45 -> 225")
+  t.assert_eq_i64(parse_duration("1:02:03"), 3723, "1:02:03 -> 3723")
+  t.assert_eq_i64(parse_duration("nope"), -1, "invalid duration")
+
+  redacted = safe_error_detail("{\"error\":{\"message\":\"bad token ya29.abc-123 and Bearer secret123\"}}")
+  t.assert(!str.contains(redacted, "ya29.abc-123"), "redacted ya29")
+  t.assert(!str.contains(redacted, "secret123"), "redacted bearer")
+  t.assert(str.contains(redacted, "[redacted]"), "redacted marker")
+
+  last_search_body = StrBox.new("")
+  browse_step = IntBox.new(0)
+  client = InnerTubeClient.new(
+    fn(url: String, body_data: String, hdrs: StrMap) -> Result[HttpRes, String] do
+      if str.contains(url, "/search")
+        last_search_body.val = body_data
+        t.assert(!hdrs.has("Authorization"), "search omits auth header")
+        s_json = "{\"contents\":{\"tabbedSearchResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"content\":{\"sectionListRenderer\":{\"contents\":[{\"musicShelfRenderer\":{\"contents\":[{\"musicResponsiveListItemRenderer\":{\"playlistItemData\":{\"videoId\":\"vid123456\"},\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Midnight City\"}]}}},{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Song\"},{\"text\":\" • \"},{\"text\":\"M83\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ARTIST\"}}}}},{\"text\":\" • \"},{\"text\":\"Hurry Up\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ALBUM\"}}}}},{\"text\":\" • \"},{\"text\":\"4:03\"}]}}}]}}]}}]}}}}]}}}"
+        return Result[HttpRes, String].ok(HttpRes.new(200, s_json, "OK"))
+      end
+
+      t.assert_eq_str(hdrs.get("Authorization") ?? "", "Bearer tv-token", "tv auth header")
+      browse_step.val += 1
+      if browse_step.val == 1
+        return Result[HttpRes, String].ok(HttpRes.new(200, "{\"continuationContents\":{\"gridContinuation\":{\"continuations\":[{\"reloadContinuationData\":{\"continuation\":\"reload1\"}}]}}}", "OK"))
+      end
+      if browse_step.val == 2
+        return Result[HttpRes, String].ok(HttpRes.new(200, "{\"items\":[{\"musicTwoRowItemRenderer\":{\"title\":{\"runs\":[{\"text\":\"Favorites\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseId\":\"VLPL123\"}}}]},\"subtitle\":{\"runs\":[{\"text\":\"Playlist\"},{\"text\":\" • \"},{\"text\":\"12 songs\"}]}}}],\"next\":{\"nextContinuationData\":{\"continuation\":\"next1\"}}}", "OK"))
+      end
+      Result[HttpRes, String].ok(HttpRes.new(200, "{\"items\":[{\"musicTwoRowItemRenderer\":{\"title\":{\"runs\":[{\"text\":\"Synth Mix\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseId\":\"VLPL456\"}}}]},\"subtitle\":{\"runs\":[{\"text\":\"Alex\"},{\"text\":\" • \"},{\"text\":\"5 songs\"}]}}}]}", "OK"))
+    end,
+    fn() -> Result[String, String] do
+      Result[String, String].ok("Bearer tv-token")
+    end
+  )
+
+  sr = client.search("M83", true)
+  match sr
+  when .err(e)
+    t.fail("search failed: #{e}")
+  when .ok(results)
+    t.assert_eq(results.len, 1.to_usize, "search count")
+    t.assert_eq_str(results[0].id, "vid123456", "search videoId")
+    t.assert_eq_str(results[0].title, "Midnight City", "search title")
+    t.assert_eq_str(results[0].artist, "M83", "search artist")
+    t.assert_eq_str(results[0].album, "Hurry Up", "search album")
+    t.assert_eq_i64(results[0].duration_seconds, 243, "search duration")
+    t.assert(str.contains(last_search_body.val, innertube.innertube_songs_filter), "songs filter param sent")
+  end
+
+  pr = client.library_playlists()
+  match pr
+  when .err(e)
+    t.fail("library_playlists failed: #{e}")
+  when .ok(playlists)
+    t.assert_eq(playlists.len, 2.to_usize, "playlist count")
+    t.assert_eq_str(playlists[0].id, "PL123", "pl 0 id")
+    t.assert_eq_i64(playlists[0].count, 12, "pl 0 count")
+    t.assert_eq_str(playlists[1].id, "PL456", "pl 1 id")
+    t.assert_eq_str(playlists[1].author, "Alex", "pl 1 author")
+    t.assert_eq_i64(playlists[1].count, 5, "pl 1 count")
+  end
+
+  t.assert_eq_str(extract_playlist_id("https://music.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOi"), "PLFgquLnL59alCl_2TQvOi", "extract list=")
+  t.assert_eq_str(extract_playlist_id("VLPL1234567890"), "PL1234567890", "extract VL")
+  t.assert_eq_str(extract_playlist_id("daft punk"), "", "non-playlist query")
+
+  tile_json = json.parse("{\"items\":[{\"tileRenderer\":{\"header\":{\"tileHeaderRenderer\":{\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://i.ytimg.com/vi/fOT0BUpITw8/hqdefault.jpg\"}]},\"thumbnailOverlays\":[{\"thumbnailOverlayTimeStatusRenderer\":{\"text\":{\"simpleText\":\"3:55\"}}}]}},\"metadata\":{\"tileMetadataRenderer\":{\"title\":{\"simpleText\":\"BELLAKEO\"},\"lines\":[{\"lineRenderer\":{\"items\":[{\"lineItemRenderer\":{\"text\":{\"runs\":[{\"text\":\"Peso Pluma\"}]}}}]}},{\"lineRenderer\":{\"items\":[{\"lineItemRenderer\":{\"text\":{\"simpleText\":\"785M\"}}},{\"lineItemRenderer\":{\"text\":{\"simpleText\":\"2y ago\"}}}]}}]}},\"onSelectCommand\":{\"watchEndpoint\":{\"videoId\":\"fOT0BUpITw8\"}}}}]}")
+  match tile_json
+  when .err(e)
+    t.fail("tile_json parse failed: #{e}")
+  when .ok(tjv)
+    tile_tracks = client.parse_tracks(tjv)
+    t.assert_eq(tile_tracks.len, 1.to_usize, "tile tracks count")
+    t.assert_eq_str(tile_tracks[0].id, "fOT0BUpITw8", "tile track id")
+    t.assert_eq_str(tile_tracks[0].title, "BELLAKEO", "tile track title")
+    t.assert_eq_str(tile_tracks[0].artist, "Peso Pluma", "tile track artist")
+    t.assert_eq_i64(tile_tracks[0].duration_seconds, 235, "tile track duration")
+  end
+
+  wr_json = json.parse("{\"musicResponsiveListItemRenderer\":{\"playlistItemData\":{\"videoId\":\"abc12345\"},\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Veridis Quo\"}]}}},{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Daft Punk\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseEndpointContextSupportedConfigs\":{\"browseEndpointContextMusicConfig\":{\"pageType\":\"MUSIC_PAGE_TYPE_ARTIST\"}}}}}]}}}],\"fixedColumns\":[{\"musicResponsiveListItemFixedColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"5:45\"}]}}}]}}")
+  match wr_json
+  when .err(e)
+    t.fail("wr_json parse failed: #{e}")
+  when .ok(wjv)
+    wr_tracks = client.parse_tracks(wjv)
+    t.assert_eq(wr_tracks.len, 1.to_usize, "web_remix fixedColumns count")
+    t.assert_eq_i64(wr_tracks[0].duration_seconds, 345, "web_remix duration 345")
+  end
+end
+
+def test_stream_resolver_ttl_and_validation() -> Void
+  fake_clock = I64Box.new(1000)
+  calls = IntBox.new(0)
+  resolver = StreamResolver.new(
+    fn(args: Array[String]) -> Result[CmdResult, String] do
+      calls.val += 1
+      t.assert_eq_str(args[0], "yt-dlp", "yt-dlp command")
+      Result[CmdResult, String].ok(CmdResult.new(0, "https://cdn.example/audio.webm\n"))
+    end,
+    1800,
+    fn() -> I64 do
+      fake_clock.val
+    end
+  )
+
+  tr = Track.new("dQw4w9WgXcQ", "Song")
+  r1 = resolver.resolve(tr)
+  match r1
+  when .ok(u1)
+    t.assert_eq_str(u1, "https://cdn.example/audio.webm", "resolved url 1")
+  when .err(e)
+    t.fail("resolve 1 failed: #{e}")
+  end
+  r2 = resolver.resolve(tr)
+  match r2
+  when .ok(u2)
+    t.assert_eq_str(u2, "https://cdn.example/audio.webm", "resolved cached url")
+  when .err(e)
+    t.fail("resolve 2 failed: #{e}")
+  end
+  t.assert_eq_i64(calls.val.to_i64, 1, "cache hit avoided second runner call")
+
+  fake_clock.val += 1801
+  r3 = resolver.resolve(tr)
+  match r3
+  when .ok(u3)
+    t.assert_eq_str(u3, "https://cdn.example/audio.webm", "resolved after ttl")
+  when .err(e)
+    t.fail("resolve 3 failed: #{e}")
+  end
+  t.assert_eq_i64(calls.val.to_i64, 2, "ttl expiry refreshed")
+
+  def_resolver = StreamResolver.new()
+  r4 = def_resolver.resolve(tr)
+  match r4
+  when .ok(u4)
+    t.assert_eq_str(u4, "https://music.youtube.com/watch?v=dQw4w9WgXcQ", "default watch_url passthrough")
+  when .err(e)
+    t.fail("default resolve failed: #{e}")
+  end
+
+  bad_r = resolver.resolve(Track.new("bad id!", "Invalid"))
+  match bad_r
+  when .ok(_)
+    t.fail("expected invalid id rejection")
+  when .err(_)
+    t.assert(true, "rejected invalid video id")
+  end
+end
+
+def test_mpv_player_ipc_roundtrip() -> Void
+  dir = make_temp_dir("mpv")
+  defer fs.remove_all(dir)
+  sock_path = path.join(dir, "mpv.sock")
+
+  srv_opt = unix_listen(sock_path)
+  t.assert(srv_opt != nil, "unix_listen")
+  if srv_opt == nil
+    return
+  end
+  srv: UnixSocket = srv_opt
+  defer srv.close()
+
+  player = MpvPlayer.new(sock_path, false)
+  defer player.shutdown()
+
+  last_state = StateBox.new(PlaybackState.stopped)
+  last_pos = F64Box.new(-1.0)
+  last_dur = F64Box.new(-1.0)
+  ends = IntBox.new(0)
+  player.on_state_change = fn(st: PlaybackState) do
+    last_state.val = st
+  end
+  player.on_time_update = fn(p: F64, d: F64) do
+    last_pos.val = p
+    last_dur.val = d
+  end
+  player.on_track_end = fn() do
+    ends.val += 1
+  end
+
+  t.assert(player.start(), "player.start")
+  conn_opt = unix_accept(srv)
+  t.assert(conn_opt != nil, "unix_accept")
+  if conn_opt == nil
+    return
+  end
+  conn: UnixSocket = conn_opt
+  defer conn.close()
+
+  player.load_url("https://cdn.example/first.webm")
+  t.assert(last_state.val == PlaybackState.playing, "state playing")
+  player.load_url("https://cdn.example/second.webm")
+
+  player.handle_ipc_message("{\"event\":\"end-file\",\"reason\":\"stop\"}")
+  t.assert_eq_i64(ends.val.to_i64, 0, "stop reason does not end track")
+
+  player.handle_ipc_message("{\"event\":\"property-change\",\"name\":\"duration\",\"data\":180.5}")
+  player.handle_ipc_message("{\"event\":\"property-change\",\"name\":\"time-pos\",\"data\":42.25}")
+  t.assert(last_dur.val > 180.4 and last_dur.val < 180.6, "duration updated")
+  t.assert(last_pos.val > 42.2 and last_pos.val < 42.3, "pos updated")
+
+  player.handle_ipc_message("{\"event\":\"property-change\",\"name\":\"pause\",\"data\":true}")
+  t.assert(last_state.val == PlaybackState.paused, "pause state updated")
+
+  player.handle_ipc_message("{\"event\":\"end-file\",\"reason\":\"eof\"}")
+  t.assert_eq_i64(ends.val.to_i64, 1, "eof triggers on_track_end")
+
+  t.assert_eq_str(sanitize_mpris_object_id("abc-123?x"), "abc_123_x", "sanitize_mpris_object_id")
+end
+
+def test_controller_rapid_override_and_fallback() -> Void
+  dir = make_temp_dir("ctrl")
+  defer fs.remove_all(dir)
+
+  sock_path = path.join(dir, "mpv.sock")
+  srv_opt = unix_listen(sock_path)
+  t.assert(srv_opt != nil, "ctrl unix_listen")
+  if srv_opt == nil
+    return
+  end
+  srv: UnixSocket = srv_opt
+  defer srv.close()
+
+  player = MpvPlayer.new(sock_path, false)
+  t.assert(player.start(), "ctrl player.start")
+  conn_opt = unix_accept(srv)
+  t.assert(conn_opt != nil, "ctrl unix_accept")
+  if conn_opt == nil
+    return
+  end
+  conn: UnixSocket = conn_opt
+  defer conn.close()
+
+  resolver = StreamResolver.new(fn(args: Array[String]) -> Result[CmdResult, String] do
+    last_arg = args[args.len - 1]
+    if str.contains(last_arg, "first11")
+      time.sleep_ms(120)
+      return Result[CmdResult, String].ok(CmdResult.new(0, "https://cdn.example/first.webm\n"))
+    end
+    Result[CmdResult, String].ok(CmdResult.new(0, "https://cdn.example/second.webm\n"))
+  end)
+
+  ctrl = Controller.new(nil, resolver, player, PlaybackQueue.new(), nil, false, nil, nil)
+  defer ctrl.shutdown()
+
+  started_id = StrBox.new("")
+  ctrl.on_track_started = fn(tr: Track) do
+    started_id.val = tr.id
+  end
+
+  ctrl.play_track(Track.new("first111", "First"))
+  ctrl.play_track(Track.new("second22", "Second"))
+
+  wi: I32 = 0
+  while wi < 30 and started_id.val != "second22"
+    time.sleep_ms(20)
+    wi += 1
+  end
+  t.assert_eq_str(started_id.val, "second22", "stale first resolution ignored")
+
+  # Fallback candidate ranking & recovery
+  orig = Track.new("o0DtUfdhmM8", "Shapeless (Judgement)", "inheartswake", "", 201)
+  cands = Array[Track].new()
+  cands.push(Track.new("cover111", "Shapeless (Judgement) Live Cover", "Random Guy", "", 195))
+  cands.push(Track.new("qoYPYUwPNVg", "Shapeless (Judgement) (feat. Adrian Fitipaldes)", "In Hearts Wake", "Divination", 201))
+  ranked = rank_fallback_candidates(orig, cands)
+  t.assert_eq(ranked.len, 2.to_usize, "ranked count")
+  t.assert_eq_str(ranked[0].id, "qoYPYUwPNVg", "official feat ranked above live cover")
+
+  client = InnerTubeClient.new(fn(_u: String, _b: String, _h: StrMap) -> Result[HttpRes, String] do
+    s_json = "{\"contents\":{\"tabbedSearchResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"content\":{\"sectionListRenderer\":{\"contents\":[{\"musicShelfRenderer\":{\"contents\":[{\"musicResponsiveListItemRenderer\":{\"playlistItemData\":{\"videoId\":\"qoYPYUwPNVg\"},\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"Shapeless (Judgement) (feat. Adrian Fitipaldes)\"}]}}},{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{\"text\":\"In Hearts Wake\"},{\"text\":\" • \"},{\"text\":\"Divination\"},{\"text\":\" • \"},{\"text\":\"3:21\"}]}}}]}}]}}]}}}}]}}}"
+    Result[HttpRes, String].ok(HttpRes.new(200, s_json, "OK"))
+  end)
+
+  sock2_path = path.join(dir, "mpv2.sock")
+  srv2_opt = unix_listen(sock2_path)
+  t.assert(srv2_opt != nil, "srv2 listen")
+  if srv2_opt == nil
+    return
+  end
+  srv2: UnixSocket = srv2_opt
+  defer srv2.close()
+
+  p2 = MpvPlayer.new(sock2_path, false)
+  t.assert(p2.start(), "p2 start")
+  c2_opt = unix_accept(srv2)
+  t.assert(c2_opt != nil, "c2 accept")
+  if c2_opt == nil
+    return
+  end
+  c2: UnixSocket = c2_opt
+  defer c2.close()
+
+  fb_resolver = StreamResolver.new(fn(args: Array[String]) -> Result[CmdResult, String] do
+    if str.contains(args[args.len - 1], "o0DtUfdhmM8")
+      return Result[CmdResult, String].err("Video unavailable")
+    end
+    Result[CmdResult, String].ok(CmdResult.new(0, "https://cdn.example/shapeless.webm\n"))
+  end)
+
+  ctrl2 = Controller.new(client, fb_resolver, p2, PlaybackQueue.new(), nil, false, nil, nil)
+  defer ctrl2.shutdown()
+
+  shuf_events = IntBox.new(0)
+  ctrl2.on_shuffle_changed = fn(en: Bool) do
+    if en
+      shuf_events.val += 1
+    end
+  end
+  t.assert(ctrl2.toggle_shuffle(), "ctrl2 toggle_shuffle")
+  t.assert_eq_i64(shuf_events.val.to_i64, 1, "shuffle callback fired")
+
+  fb_started = StrBox.new("")
+  ctrl2.on_track_started = fn(tr: Track) do
+    fb_started.val = tr.id
+  end
+  ctrl2.play_track(orig)
+  wi = 0
+  while wi < 40 and fb_started.val != "qoYPYUwPNVg"
+    time.sleep_ms(25)
+    wi += 1
+  end
+  t.assert_eq_str(fb_started.val, "qoYPYUwPNVg", "fallback replacement played")
+  qcur = ctrl2.queue.current_track()
+  t.assert(qcur != nil and qcur.id == "qoYPYUwPNVg", "queue replaced unavailable track")
+end
+
+def test_art_cache_allowlist_and_dedup() -> Void
+  t.assert(is_allowed_thumb_url("https://i.ytimg.com/vi/fOT0BUpITw8/hqdefault.jpg"), "allow i.ytimg.com")
+  t.assert(is_allowed_thumb_url("https://lh3.googleusercontent.com/abc=w120-h120"), "allow googleusercontent")
+  t.assert(!is_allowed_thumb_url("http://i.ytimg.com/insecure.jpg"), "reject http")
+  t.assert(!is_allowed_thumb_url("https://evil.example.com/art.jpg"), "reject untrusted host")
+
+  downloads = IntBox.new(0)
+  cache = ArtCache.new(fn(_url: String) -> Result[HttpBytesRes, String] do
+    downloads.val += 1
+    time.sleep_ms(40)
+    bs = Array[U8].new()
+    bs.push(1)
+    bs.push(2)
+    bs.push(3)
+    bs.push(4)
+    Result[HttpBytesRes, String].ok(HttpBytesRes.new(200, bs))
+  end)
+
+  callbacks = IntBox.new(0)
+  cache.fetch_async("https://i.ytimg.com/vi/test/hqdefault.jpg", fn(_u: String, b: Array[U8]) do
+    t.assert_eq(b.len, 4.to_usize, "art bytes len")
+    callbacks.val += 1
+  end)
+  cache.fetch_async("https://i.ytimg.com/vi/test/hqdefault.jpg", fn(_u: String, b: Array[U8]) do
+    t.assert_eq(b.len, 4.to_usize, "dedup art bytes len")
+    callbacks.val += 1
+  end)
+
+  wi: I32 = 0
+  while wi < 30 and callbacks.val < 2
+    time.sleep_ms(20)
+    wi += 1
+  end
+  t.assert_eq_i64(callbacks.val.to_i64, 2, "both callbacks invoked")
+  t.assert_eq_i64(downloads.val.to_i64, 1, "single deduplicated download")
+  cached = cache.get_cached("https://i.ytimg.com/vi/test/hqdefault.jpg")
+  t.assert(cached != nil and cached.len == 4.to_usize, "bytes cached")
+end
+
+def test_visualizer_dsp_and_spectrum() -> Void
+  viz = AudioVisualizer.new()
+  pcm = StaticArray[F32, 512].zero()
+  i: Usize = 0
+  while i < 512
+    # DC offset 0.25 + 440 Hz-like sine
+    pcm[i] = (0.25 + 0.4 * math.sin(2.0 * visualizer.viz_pi * 6.0 * i.to_f64 / 512.0)).to_f32
+    i += 1
+  end
+  viz.process_frame(&pcm[0], 512)
+  snap = viz.snapshot()
+
+  t.assert(snap.rms > 0.05, "rms active")
+  t.assert(snap.phase > 0.0, "phase advances")
+  edge0 = snap.points[0]
+  if edge0 < 0.0.to_f32
+    edge0 = -edge0
+  end
+  edge_n = snap.points[visualizer.viz_wave_points - 1]
+  if edge_n < 0.0.to_f32
+    edge_n = -edge_n
+  end
+  t.assert(edge0 < 0.01.to_f32, "left edge tapers to zero")
+  t.assert(edge_n < 0.01.to_f32, "right edge tapers to zero")
+
+  # Spectrum bars should show non-zero energy
+  max_bar: F32 = 0.0.to_f32
+  bi: Usize = 0
+  while bi < visualizer.viz_bar_count
+    if snap.bars[bi] > max_bar
+      max_bar = snap.bars[bi]
+    end
+    bi += 1
+  end
+  t.assert(max_bar > 0.05.to_f32, "goertzel spectrum bars active")
+
+  prev_rms = snap.rms
+  viz.decay_frame()
+  snap2 = viz.snapshot()
+  t.assert(snap2.rms < prev_rms, "decay reduces rms")
+end
+
+def test_ui_layout_and_rendering_smoke() -> Void
+  l_hidden = compute_ui_layout(1180, 740, false, false)
+  t.assert_eq_i64(l_hidden.viz_rect.h.to_i64, 0, "viz hidden height 0")
+  t.assert(l_hidden.results_panel.w > 400, "results panel wide")
+  t.assert(l_hidden.player_bar.y > l_hidden.results_panel.y + l_hidden.results_panel.h, "player bar below panels")
+
+  l_wave = compute_ui_layout(1180, 740, true, false)
+  t.assert_eq_i64(l_wave.viz_rect.h.to_i64, 74, "compact wave height 74")
+  t.assert(l_wave.results_panel.h < l_hidden.results_panel.h, "panels shrink cleanly for wave strip")
+
+  l_plus = compute_ui_layout(1180, 740, true, true)
+  t.assert_eq_i64(l_plus.viz_rect.h.to_i64, 156, "expanded wave+ height 156")
+
+  w: I32 = 1040
+  h: I32 = 660
+  raw = yt_calloc((w * h).to_usize, 4)
+  t.assert(raw != nil, "alloc render smoke fb")
+  defer yt_free(raw)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  ctrl = Controller.new(nil, nil, MpvPlayer.new("/tmp/unused-test.sock", false), PlaybackQueue.new(), nil, false, nil, nil)
+  app = YthcUi.new(ctrl, "")
+  app.theme_mgr.reload_theme()
+  app.state.viz_mode = 1
+  app.state.play_state = PlaybackState.playing
+  app.state.status_text = "Playing"
+  app.state.results_heading = "Search Results"
+  app.state.results_subheading = "2 tracks"
+  app.state.now_title = "Midnight City"
+  app.state.now_artist = "M83"
+  app.state.elapsed_sec = 45.0
+  app.state.duration_sec = 243.0
+
+  pls = Array[Playlist].new()
+  pls.push(Playlist.new("PL1", "Favorites", 12, "Library"))
+  app.state.playlists = pls
+
+  trs = Array[Track].new()
+  trs.push(Track.new("vid111111", "Midnight City", "M83", "Hurry Up", 243))
+  trs.push(Track.new("vid222222", "Veridis Quo", "Daft Punk", "Discovery", 345))
+  app.state.results = trs
+  app.state.queue_tracks = trs
+  app.state.queue_index = 0
+
+  pcm = StaticArray[F32, 512].zero()
+  pi: Usize = 0
+  while pi < 512
+    pcm[pi] = (0.35 * math.sin(2.0 * visualizer.viz_pi * 5.0 * pi.to_f64 / 512.0)).to_f32
+    pi += 1
+  end
+  app.visualizer.process_frame(&pcm[0], 512)
+
+  c = canvas_init(bitcast[Ptr[U32]](raw), w, h)
+  canvas_set_font(&c, &fe)
+  app.render_frame(&c, win_input_empty())
+
+  # Also smoke-test modal rendering
+  app.state.show_help_modal = true
+  app.render_frame(&c, win_input_empty())
+
+  bg_px = color_to_argb(app.theme_mgr.theme.bg)
+  non_bg: Usize = 0
+  total = (w * h).to_usize
+  idx: Usize = 0
+  while idx < total
+    if c.pixels[idx] != bg_px
+      non_bg += 1
+    end
+    idx += 1
+  end
+  t.assert(non_bg > 150000, "rendered YTHC UI visible across framebuffer")
+end

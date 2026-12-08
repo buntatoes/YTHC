@@ -1,0 +1,94 @@
+# Core domain types for YTHC playback, queue, and InnerTube metadata.
+
+import "std/str" as str
+
+@[repr(U32)]
+enum PlaybackState
+  stopped = 0
+  loading = 1
+  playing = 2
+  paused = 3
+end
+
+@[repr(U32)]
+enum RepeatMode
+  none = 0
+  all = 1
+  one = 2
+end
+
+def pad2_i64(v: I64) -> String
+  if v < 10
+    return "0#{v}"
+  end
+  "#{v}"
+end
+
+def format_duration(total_seconds: I64) -> String
+  if total_seconds <= 0
+    return "--:--"
+  end
+  hours = total_seconds / 3600
+  minutes = (total_seconds % 3600) / 60
+  seconds = total_seconds % 60
+  if hours > 0
+    return "#{hours}:#{pad2_i64(minutes)}:#{pad2_i64(seconds)}"
+  end
+  "#{minutes}:#{pad2_i64(seconds)}"
+end
+
+class Track
+  id: String
+  title: String
+  artist: String
+  album: String
+  duration_seconds: I64
+  thumbnail_url: String
+
+  def initialize(
+    id: String,
+    title: String,
+    artist: String = "Unknown Artist",
+    album: String = "",
+    duration_seconds: I64 = -1,
+    thumbnail_url: String = ""
+  )
+    @id = str.trim(id)
+    @title = str.trim(title)
+    a = str.trim(artist)
+    if a.len > 0
+      @artist = a
+    else
+      @artist = "Unknown Artist"
+    end
+    @album = str.trim(album)
+    @duration_seconds = duration_seconds
+    @thumbnail_url = str.trim(thumbnail_url)
+  end
+
+  def watch_url() -> String
+    "https://music.youtube.com/watch?v=#{@id}"
+  end
+
+  def formatted_duration() -> String
+    format_duration(@duration_seconds)
+  end
+
+  def clone_track() -> Track
+    Track.new(@id, @title, @artist, @album, @duration_seconds, @thumbnail_url)
+  end
+end
+
+class Playlist
+  id: String
+  title: String
+  count: I64
+  author: String
+
+  def initialize(id: String, title: String, count: I64 = -1, author: String = "")
+    @id = str.trim(id)
+    @title = str.trim(title)
+    @count = count
+    @author = str.trim(author)
+  end
+end
